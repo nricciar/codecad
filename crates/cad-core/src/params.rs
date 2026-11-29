@@ -9,6 +9,7 @@ pub struct ScriptParam {
     pub step: f64,
     pub is_int: bool,
     pub unit: String,
+    pub description: String,
     pub line: usize,
 }
 
@@ -48,7 +49,8 @@ fn parse_param_line(line: &str, line_num: usize) -> Option<ScriptParam> {
     let open = c.find('[')?;
     let close = c[open + 1..].find(']')? + open + 1;
     let spec = c[open + 1..close].trim();
-    let unit = c[close + 1..].trim().to_string();
+    let trailing = c[close + 1..].trim();
+    let (unit, description) = split_unit_and_description(trailing);
 
     let (range_part, step_part) = match spec.split_once(',') {
         Some((r, s)) => (r.trim(), Some(s.trim())),
@@ -81,8 +83,43 @@ fn parse_param_line(line: &str, line_num: usize) -> Option<ScriptParam> {
         step,
         is_int: is_int && (step - step.round()).abs() < 1e-9,
         unit,
+        description,
         line: line_num,
     })
+}
+
+/// Separate a short unit (e.g. `mm`, `deg`, `%`) from an optional longer description
+/// (e.g. `(1 = flat plate, 3 = standard brick)` or `mm — overall height`).
+fn split_unit_and_description(trailing: &str) -> (String, String) {
+    if trailing.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut parts = trailing.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+
+    let is_short_unit = first.chars().count() <= 4
+        && first
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || matches!(ch, '°' | '%'));
+
+    if is_short_unit {
+        let desc = rest
+            .trim_start_matches(['-', '—', '–', ':'])
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim()
+            .to_string();
+        (first.to_string(), desc)
+    } else {
+        let desc = trailing
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim()
+            .to_string();
+        (String::new(), desc)
+    }
 }
 
 fn default_step(min: f64, max: f64, is_int: bool) -> f64 {
@@ -162,20 +199,26 @@ mod tests {
         let src = "\
 let width  = 68.0; // [30..120, 2] mm
 let holes  = 6;    // [3..12, 1]
+let plates = 3;    // [1..6, 1] (1 = flat plate, 3 = standard brick)
 let plain  = 10.0; // normal comment
 ";
         let params = parse_params(src);
-        assert_eq!(params.len(), 2);
+        assert_eq!(params.len(), 3);
         assert_eq!(params[0].name, "width");
         assert_eq!(params[0].value, 68.0);
         assert_eq!(params[0].min, 30.0);
         assert_eq!(params[0].max, 120.0);
         assert_eq!(params[0].step, 2.0);
         assert_eq!(params[0].unit, "mm");
+        assert_eq!(params[0].description, "");
         assert!(!params[0].is_int);
 
         assert_eq!(params[1].name, "holes");
         assert!(params[1].is_int);
+
+        assert_eq!(params[2].name, "plates");
+        assert_eq!(params[2].unit, "");
+        assert_eq!(params[2].description, "1 = flat plate, 3 = standard brick");
 
         let updated = update_param_in_script(src, "width", 84.5, false);
         assert!(updated.contains("let width  = 84.5; // [30..120, 2] mm"));

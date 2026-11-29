@@ -696,11 +696,17 @@ fn App() -> Html {
                                                     let line = p.line;
                                                     let on_up_s = on_param_update.clone();
                                                     let on_up_n = on_param_update.clone();
+                                                    let has_desc = !p.description.is_empty();
+                                                    let tip = if has_desc {
+                                                        format!("{} (click to jump to line {})", p.description, line)
+                                                    } else {
+                                                        format!("Jump to line {line}")
+                                                    };
                                                     html! {
                                                         <div class="param-row">
                                                             <button
-                                                                class="param-name"
-                                                                title="Jump to declaration"
+                                                                class={classes!("param-name", has_desc.then_some("has-tip"))}
+                                                                title={tip}
                                                                 onclick={Callback::from(move |_| bridge::jump_to_line(line))}
                                                             >
                                                                 {&p.name}

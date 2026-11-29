@@ -287,4 +287,71 @@ show_named(hub,   "rotor_hub",   "#5b9bd5");
 show_named(shaft, "drive_shaft", "#c96b8c");
 "##,
     },
+    ExampleScript {
+        id: "brick",
+        title: "Parametric Brick",
+        description: "Interlocking 8 mm pitch brick with conditional bottom anti-stud tubes",
+        code: r##"// Parametric Interlocking Brick (authentic 8 mm pitch)
+// Try dragging studs_x / studs_y down to 1 in the Parameters tab,
+// or flip on Section to inspect the hollow underside and anti-stud tubes!
+
+let studs_x = 4; // [1..8, 1]
+let studs_y = 2; // [1..6, 1]
+let plates  = 3; // [1..6, 1] (1 = flat plate, 3 = standard brick)
+
+// Standard brick dimensions (mm)
+let pitch     = 8.0;
+let clearance = 0.2;  // 0.1 mm per side
+let wall      = 1.5;
+let top_wall  = 1.2;
+let stud_d    = 4.8;
+let stud_h    = 1.7;
+let tube_od   = 6.51; // tangentially grips 4 diagonal studs
+let tube_id   = 4.8;
+
+let w = studs_x * pitch - clearance;
+let d = studs_y * pitch - clearance;
+let h = plates * 3.2;
+
+// 1. Hollow outer shell (open at Z = 0)
+let outer  = rect(w, d).extrude(h, "outer");
+let cavity = rect(w - 2.0 * wall, d - 2.0 * wall)
+    .extrude(xy().translate(0, 0, -1.0), h - top_wall + 1.0, "cavity");
+let shell  = outer - cavity;
+
+// Collect parts to union in one exact B-rep pass
+let parts = [shell];
+
+// 2. Top studs (embedded 0.4 mm into roof for a clean union)
+let stud_prof = circle(stud_d);
+for ix in 0..studs_x {
+    for iy in 0..studs_y {
+        let x = (ix - (studs_x - 1) / 2.0) * pitch;
+        let y = (iy - (studs_y - 1) / 2.0) * pitch;
+        parts.push(
+            stud_prof.extrude(xy().translate(x, y, h - 0.4), stud_h + 0.4, "stud")
+        );
+    }
+}
+
+// 3. Bottom anti-stud tubes — only when BOTH sides are > 1
+//    (1x1, 1x5, 5x1 -> 0 tubes; 2x2 -> 1; 2x3 -> 2; 2x4 -> 3)
+if studs_x > 1 && studs_y > 1 {
+    let tube_prof = circle(tube_od).with_hole(circle(tube_id));
+    let tube_h = h - top_wall + 0.4;
+    for ix in 0..(studs_x - 1) {
+        for iy in 0..(studs_y - 1) {
+            let x = (ix - (studs_x - 2) / 2.0) * pitch;
+            let y = (iy - (studs_y - 2) / 2.0) * pitch;
+            parts.push(
+                tube_prof.extrude(xy().translate(x, y, 0.0), tube_h, "tube")
+            );
+        }
+    }
+}
+
+let brick = union_all(parts);
+show_named(brick, `brick_${studs_x}x${studs_y}`, "#d93829");
+"##,
+    },
 ];

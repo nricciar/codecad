@@ -421,6 +421,11 @@ body {
   text-decoration: underline;
 }
 
+.param-name.has-tip {
+  text-decoration: underline dotted rgba(154, 203, 255, 0.55);
+  text-underline-offset: 3px;
+}
+
 .param-slider {
   width: 100%;
   accent-color: var(--accent);
