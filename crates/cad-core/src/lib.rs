@@ -1,7 +1,10 @@
 pub mod bindings;
 pub mod examples;
+pub mod params;
 pub mod tess;
 pub mod types;
+
+pub use params::{ScriptParam, parse_params, update_param_in_script};
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
@@ -78,7 +81,9 @@ fn extract_eval_diagnostic(err: &EvalAltResult) -> Diagnostic {
     }
 }
 
-fn run_script_to_items(script: &str) -> Result<(Vec<SceneItem>, Vec<String>), (Diagnostic, Vec<String>)> {
+fn run_script_to_items(
+    script: &str,
+) -> Result<(Vec<SceneItem>, Vec<String>), (Diagnostic, Vec<String>)> {
     let scene = Rc::new(RefCell::new(Vec::<SceneItem>::new()));
     let logs = Rc::new(RefCell::new(Vec::<String>::new()));
 
@@ -308,7 +313,11 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
             let is_method = receiver.is_some();
 
             let param_names: Vec<String> = if is_method {
-                parsed_params.iter().skip(1).map(|(n, _)| n.clone()).collect()
+                parsed_params
+                    .iter()
+                    .skip(1)
+                    .map(|(n, _)| n.clone())
+                    .collect()
             } else {
                 parsed_params.iter().map(|(n, _)| n.clone()).collect()
             };
@@ -406,7 +415,10 @@ fn friendly_param_type(param_name: &str, raw_type: &str) -> String {
 fn clean_type_name(raw: &str) -> String {
     let mut s = raw.trim();
     // Unwrap RhaiResult<T> or Result<T, E>
-    if let Some(inner) = s.strip_prefix("RhaiResult<").and_then(|x| x.strip_suffix('>')) {
+    if let Some(inner) = s
+        .strip_prefix("RhaiResult<")
+        .and_then(|x| x.strip_suffix('>'))
+    {
         s = inner.trim();
     } else if let Some(inner) = s.strip_prefix("Result<").and_then(|x| x.strip_suffix('>')) {
         s = inner.split(',').next().unwrap_or(inner).trim();
@@ -451,11 +463,7 @@ mod tests {
                 res.stats.total_triangles,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
-            assert!(
-                res.ok,
-                "example '{}' failed: {:?}",
-                ex.id, res.diagnostics
-            );
+            assert!(res.ok, "example '{}' failed: {:?}", ex.id, res.diagnostics);
             assert!(
                 !res.parts.is_empty(),
                 "example '{}' produced no parts",
@@ -494,15 +502,37 @@ mod tests {
     fn metadata_contains_documented_cad_functions() {
         let docs = api_docs();
         for d in &docs {
-            println!("{:8} recv={:?} ret={}  {}", d.kind, d.receiver, d.returns, d.signature);
+            println!(
+                "{:8} recv={:?} ret={}  {}",
+                d.kind, d.receiver, d.returns, d.signature
+            );
         }
-        assert!(docs.iter().any(|d| d.name == "cylinder" && d.kind == "function" && d.returns == "Solid"));
-        assert!(docs.iter().any(|d| d.name == "translate" && d.receiver.as_deref() == Some("Solid") && d.returns == "Solid"));
-        assert!(docs.iter().any(|d| d.name == "translate" && d.receiver.as_deref() == Some("Frame") && d.returns == "Frame"));
-        assert!(docs.iter().any(|d| d.name == "extrude" && d.receiver.as_deref() == Some("Profile") && d.returns == "Solid"));
-        assert!(docs.iter().any(|d| d.name == "fillet" && d.receiver.as_deref() == Some("Solid") && !d.doc.is_empty()));
-        assert!(docs.iter().any(|d| d.name == "line_to" && d.receiver.as_deref() == Some("Sketch") && d.returns == "Sketch"));
-        assert!(docs.iter().any(|d| d.name == "shell" && d.receiver.as_deref() == Some("Solid")));
-        assert!(docs.iter().any(|d| d.name == "loft" && d.kind == "function" && d.returns == "Solid"));
+        assert!(
+            docs.iter()
+                .any(|d| d.name == "cylinder" && d.kind == "function" && d.returns == "Solid")
+        );
+        assert!(docs.iter().any(|d| d.name == "translate"
+            && d.receiver.as_deref() == Some("Solid")
+            && d.returns == "Solid"));
+        assert!(docs.iter().any(|d| d.name == "translate"
+            && d.receiver.as_deref() == Some("Frame")
+            && d.returns == "Frame"));
+        assert!(docs.iter().any(|d| d.name == "extrude"
+            && d.receiver.as_deref() == Some("Profile")
+            && d.returns == "Solid"));
+        assert!(docs.iter().any(|d| d.name == "fillet"
+            && d.receiver.as_deref() == Some("Solid")
+            && !d.doc.is_empty()));
+        assert!(docs.iter().any(|d| d.name == "line_to"
+            && d.receiver.as_deref() == Some("Sketch")
+            && d.returns == "Sketch"));
+        assert!(
+            docs.iter()
+                .any(|d| d.name == "shell" && d.receiver.as_deref() == Some("Solid"))
+        );
+        assert!(
+            docs.iter()
+                .any(|d| d.name == "loft" && d.kind == "function" && d.returns == "Solid")
+        );
     }
 }

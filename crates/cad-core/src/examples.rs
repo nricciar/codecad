@@ -17,8 +17,11 @@ pub const EXAMPLES: &[ExampleScript] = &[
 // Tip: hover any 3D face to inspect its springrep name,
 // and click a face to insert its name at your cursor!
 
-let len    = 56.0;
-let flange = 6.0;
+let len    = 56.0; // [30..100, 2] mm
+let flange = 6.0;  // [3..12, 0.5] mm
+let bore_d = 21.0; // [10..24, 0.5] mm
+let fillet_r = 4.0; // [1..8, 0.5] mm
+let n_bolts = 6;   // [3..10, 1]
 let top_z  = len - flange;
 
 fn disc(d, z, h, tag) {
@@ -30,21 +33,21 @@ let body = disc(64, 0, flange, "base")
          + disc(28, flange, top_z - flange, "tube")
          + disc(64, top_z, flange, "top");
 
-// 2. Fillet both tube-to-flange roots (r = 4 mm)
+// 2. Fillet both tube-to-flange roots
 let body = body.fillet(
     [["base.end", "tube.side"], ["top.start", "tube.side"]],
-    4.0,
+    fillet_r,
     "root"
 );
 
-// 3. Cut the 21 mm bore through the center
-let body = body - disc(21, -1, len + 2, "bore");
+// 3. Cut the central bore through the spool
+let body = body - disc(bore_d, -1, len + 2, "bore");
 
-// 4. Cut 6 bolt holes on each flange (12 total) at R = 24.5 mm
+// 4. Cut bolt holes on each flange at R = 24.5 mm
 let holes = [];
 for z in [-1.0, top_z - 1.0] {
-    for i in 0..6 {
-        let a = deg(i * 60.0);
+    for i in 0..n_bolts {
+        let a = deg(i * (360.0 / n_bolts));
         let x = 24.5 * a.cos();
         let y = 24.5 * a.sin();
         holes.push(
@@ -75,11 +78,11 @@ part
 // Tip: hover any 3D face to inspect its springrep name,
 // and click a face to insert its name at your cursor!
 
-let width   = 68.0;
-let depth   = 44.0;
-let thick   = 8.0;
-let bore_d  = 22.0;
-let corner  = 6.0;
+let width   = 68.0; // [45..110, 2] mm
+let depth   = 44.0; // [36..80, 2] mm
+let thick   = 8.0;  // [4..18, 0.5] mm
+let bore_d  = 22.0; // [10..30, 1] mm
+let corner  = 6.0;  // [1..14, 0.5] mm
 
 // Base plate from a rounded rectangle profile
 let plate = rounded_rect(width, depth, corner).extrude(thick, "plate");
@@ -125,10 +128,10 @@ part
         code: r##"// Two-Part Electronics Enclosure
 // Uses shell(), named face selection, and multi-part show()
 
-let w = 72.0;
-let d = 50.0;
-let h = 24.0;
-let wall = 2.5;
+let w    = 72.0; // [50..120, 2] mm
+let d    = 50.0; // [36..90, 2] mm
+let h    = 24.0; // [14..50, 1] mm
+let wall = 2.5;  // [1.5..5.0, 0.25] mm
 
 // Outer body shelled inward through its top face ("body.end")
 let body = rounded_rect(w, d, 7.0)
@@ -213,11 +216,13 @@ part
 // Both swept from analytic profiles along exact 3D paths
 
 // 1. Helical spring: circle on XZ plane offset by coil radius
-let coil_r = 16.0;
-let wire_d = 4.2;
+let coil_r = 16.0; // [10..28, 1] mm
+let wire_d = 4.2;  // [2.0..6.5, 0.2] mm
+let pitch  = 9.0;  // [6..16, 0.5] mm
+let turns  = 4.5;  // [1.5..8.0, 0.5]
 let spring_frame = xz().translate(coil_r, 0, 0);
 let spring = circle(wire_d)
-    .helix(spring_frame, [0, 0, 0], [0, 0, 1], 9.0, 4.5, "spring");
+    .helix(spring_frame, [0, 0, 0], [0, 0, 1], pitch, turns, "spring");
 
 // 2. Bent pipe swept along straight + arc legs
 let pipe_profile = circle(10.0).with_hole(circle(6.8));
@@ -261,8 +266,8 @@ let cutters = [
     block(4.5, 4.5, 30.0, "keyway").translate(0, 8.5, -2)
 ];
 
-let n_bolts = 6;
-let pcd_r = 25.0;
+let n_bolts = 6;    // [3..10, 1]
+let pcd_r   = 25.0; // [21..28, 0.5] mm
 for i in 0..n_bolts {
     let angle = i * (360.0 / n_bolts);
     let bolt = cylinder(2.6, 14.0, "bolt")

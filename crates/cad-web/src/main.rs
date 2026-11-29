@@ -2,14 +2,18 @@ mod bridge;
 
 use std::rc::Rc;
 
-use cad_core::{ApiDocEntry, Diagnostic, ModelStats, api_docs, check_syntax, examples::EXAMPLES};
-use gloo_timers::callback::Timeout;
+use cad_core::{
+    ApiDocEntry, Diagnostic, ModelStats, api_docs, check_syntax, examples::EXAMPLES, parse_params,
+    update_param_in_script,
+};
+use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
+    Params,
     Problems,
     Faces,
     Console,
@@ -28,15 +32,18 @@ fn App() -> Html {
     let quality = use_state(|| 1.0f64);
 
     let is_building = use_state(|| true);
+    let show_vp_loader = use_state(|| false);
+    let build_elapsed_ds = use_state(|| 0u32);
     let eval_ok = use_state(|| true);
     let eval_ms = use_state(|| 0.0f64);
     let diagnostics = use_state(Vec::<Diagnostic>::new);
     let logs = use_state(Vec::<String>::new);
     let face_names = use_state(Vec::<String>::new);
     let stats = use_state(ModelStats::default);
+    let params = use_state(|| parse_params(EXAMPLES[0].code));
 
     let hovered_face = use_state(String::new);
-    let active_tab = use_state(|| BottomTab::Problems);
+    let active_tab = use_state(|| BottomTab::Params);
     let show_docs = use_state(|| false);
     let docs_filter = use_state(String::new);
 
@@ -45,15 +52,22 @@ fn App() -> Html {
     let wireframe_mode = use_state(|| false);
     let show_grid = use_state(|| true);
 
+    let clip_enabled = use_state(|| false);
+    let clip_axis = use_state(|| "z".to_string());
+    let clip_t = use_state(|| 0.5f64);
+    let clip_flip = use_state(|| false);
+
     let left_pct = use_state(|| 46.0f64);
     let dragging = use_state(|| false);
 
     let editor_ref = use_node_ref();
     let viewport_ref = use_node_ref();
 
-    // Separate timers for fast syntax-lint (120ms) and background worker eval (500ms)
+    // Separate timers for fast syntax-lint (120ms), background worker eval (500ms), and slider scrub (50ms)
     let lint_timer = use_mut_ref(|| None::<Timeout>);
     let eval_timer = use_mut_ref(|| None::<Timeout>);
+    let param_timer = use_mut_ref(|| None::<Timeout>);
+    let latest_params = use_mut_ref(|| parse_params(EXAMPLES[0].code));
     let closures_hold = use_mut_ref(Vec::<Box<dyn std::any::Any>>::new);
 
     // CodeMirror owns the text buffer; keep latest copy in a RefCell so typing triggers ZERO Yew re-renders!
@@ -116,11 +130,11 @@ fn App() -> Html {
         let face_names = face_names.clone();
         let stats = stats.clone();
         let active_tab = active_tab.clone();
+        let params = params.clone();
+        let latest_params = latest_params.clone();
 
         use_effect_with(*bridge_ready, move |ready| {
-            if *ready
-                && let (Some(ed_el), Some(vp_el)) = (editor_ref.cast(), viewport_ref.cast())
-            {
+            if *ready && let (Some(ed_el), Some(vp_el)) = (editor_ref.cast(), viewport_ref.cast()) {
                 let initial = latest_code.borrow().clone();
 
                 // 1. Worker callbacks (off-thread B-rep eval & STEP/STL export)
@@ -136,58 +150,64 @@ fn App() -> Html {
                 let fnm = face_names.clone();
                 let st = stats.clone();
                 let at = active_tab.clone();
-                let on_eval_done = Closure::<dyn FnMut(bool, f64, String, String, String, String)>::new(
-                    move |ok: bool,
-                          ms: f64,
-                          diags_json: String,
-                          logs_json: String,
-                          faces_json: String,
-                          stats_json: String| {
-                        eo.set(ok);
-                        em.set(ms);
+                let on_eval_done =
+                    Closure::<dyn FnMut(bool, f64, String, String, String, String)>::new(
+                        move |ok: bool,
+                              ms: f64,
+                              diags_json: String,
+                              logs_json: String,
+                              faces_json: String,
+                              stats_json: String| {
+                            eo.set(ok);
+                            em.set(ms);
 
-                        let parsed_diags: Vec<Diagnostic> =
-                            serde_json::from_str(&diags_json).unwrap_or_default();
-                        let parsed_logs: Vec<String> =
-                            serde_json::from_str(&logs_json).unwrap_or_default();
+                            let parsed_diags: Vec<Diagnostic> =
+                                serde_json::from_str(&diags_json).unwrap_or_default();
+                            let parsed_logs: Vec<String> =
+                                serde_json::from_str(&logs_json).unwrap_or_default();
 
-                        if ok {
-                            if let Ok(parsed_faces) =
-                                serde_json::from_str::<Vec<String>>(&faces_json)
-                            {
-                                fnm.set(parsed_faces);
+                            if ok {
+                                if let Ok(parsed_faces) =
+                                    serde_json::from_str::<Vec<String>>(&faces_json)
+                                {
+                                    fnm.set(parsed_faces);
+                                }
+                                if let Ok(parsed_stats) =
+                                    serde_json::from_str::<ModelStats>(&stats_json)
+                                {
+                                    st.set(parsed_stats);
+                                }
+                            } else {
+                                at.set(BottomTab::Problems);
                             }
-                            if let Ok(parsed_stats) =
-                                serde_json::from_str::<ModelStats>(&stats_json)
-                            {
-                                st.set(parsed_stats);
-                            }
-                        } else {
-                            at.set(BottomTab::Problems);
-                        }
 
-                        dg.set(parsed_diags);
-                        lg.set(parsed_logs);
-                    },
-                );
+                            dg.set(parsed_diags);
+                            lg.set(parsed_logs);
+                        },
+                    );
 
                 let dg_exp = diagnostics.clone();
                 let at_exp = active_tab.clone();
-                let on_export_done = Closure::<dyn FnMut(bool, String, String, String, String)>::new(
-                    move |ok: bool, filename: String, mime: String, content: String, error: String| {
-                        if ok {
-                            bridge::download_text_file(&filename, &content, &mime);
-                        } else {
-                            dg_exp.set(vec![Diagnostic {
-                                line: 1,
-                                col: 1,
-                                severity: "error".into(),
-                                message: error,
-                            }]);
-                            at_exp.set(BottomTab::Problems);
-                        }
-                    },
-                );
+                let on_export_done =
+                    Closure::<dyn FnMut(bool, String, String, String, String)>::new(
+                        move |ok: bool,
+                              filename: String,
+                              mime: String,
+                              content: String,
+                              error: String| {
+                            if ok {
+                                bridge::download_text_file(&filename, &content, &mime);
+                            } else {
+                                dg_exp.set(vec![Diagnostic {
+                                    line: 1,
+                                    col: 1,
+                                    severity: "error".into(),
+                                    message: error,
+                                }]);
+                                at_exp.set(BottomTab::Problems);
+                            }
+                        },
+                    );
 
                 bridge::init_worker(&on_busy, &on_eval_done, &on_export_done);
 
@@ -200,6 +220,8 @@ fn App() -> Html {
                 let et = eval_timer.clone();
                 let dg_lint = diagnostics.clone();
                 let eo_lint = eval_ok.clone();
+                let pr_lint = params.clone();
+                let lp_lint = latest_params.clone();
                 let on_change = Closure::<dyn FnMut(String)>::new(move |new_code: String| {
                     *lc.borrow_mut() = new_code.clone();
 
@@ -213,11 +235,20 @@ fn App() -> Html {
                     let et_for_eval = et.clone();
                     let dg_for_lint = dg_lint.clone();
                     let eo_for_lint = eo_lint.clone();
+                    let pr_for_lint = pr_lint.clone();
+                    let lp_for_lint = lp_lint.clone();
 
                     let timer = Timeout::new(120, move || {
+                        // Sync parameter sliders only if a parameter definition/value actually changed
+                        let parsed_params = parse_params(&code_for_lint);
+                        if *lp_for_lint.borrow() != parsed_params {
+                            *lp_for_lint.borrow_mut() = parsed_params.clone();
+                            pr_for_lint.set(parsed_params);
+                        }
+
                         let syntax_diags = check_syntax(&code_for_lint);
-                        let diags_json = serde_json::to_string(&syntax_diags)
-                            .unwrap_or_else(|_| "[]".into());
+                        let diags_json =
+                            serde_json::to_string(&syntax_diags).unwrap_or_else(|_| "[]".into());
                         bridge::set_editor_diagnostics(&diags_json);
 
                         if syntax_diags.is_empty() {
@@ -278,13 +309,68 @@ fn App() -> Html {
         });
     }
 
+    // Show the viewport loading indicator only if a build takes >150ms (avoids flicker on fast edits)
+    {
+        let show_vp_loader = show_vp_loader.clone();
+        let build_elapsed_ds = build_elapsed_ds.clone();
+        use_effect_with(*is_building, move |building| {
+            let mut delay_timer = None;
+            let mut tick_interval = None;
+            if *building {
+                build_elapsed_ds.set(0);
+                let svl = show_vp_loader.clone();
+                delay_timer = Some(Timeout::new(150, move || {
+                    svl.set(true);
+                }));
+                let ds = build_elapsed_ds.clone();
+                let mut count = 0u32;
+                tick_interval = Some(Interval::new(100, move || {
+                    count += 1;
+                    ds.set(count);
+                }));
+            } else {
+                show_vp_loader.set(false);
+                build_elapsed_ds.set(0);
+            }
+            move || {
+                drop(delay_timer);
+                drop(tick_interval);
+            }
+        });
+    }
+
     // Sync viewport display options
     {
         use_effect_with(
-            (*bridge_ready, *show_edges, *xray_mode, *wireframe_mode, *show_grid),
+            (
+                *bridge_ready,
+                *show_edges,
+                *xray_mode,
+                *wireframe_mode,
+                *show_grid,
+            ),
             |&(ready, edges, xray, wire, grid)| {
                 if ready {
                     bridge::set_viewport_options(edges, xray, wire, grid);
+                }
+                || ()
+            },
+        );
+    }
+
+    // Sync 3D cross-section clip plane
+    {
+        use_effect_with(
+            (
+                *bridge_ready,
+                *clip_enabled,
+                (*clip_axis).clone(),
+                *clip_t,
+                *clip_flip,
+            ),
+            |(ready, enabled, axis, t, flip)| {
+                if *ready {
+                    bridge::set_clip_plane(*enabled, axis, *t, *flip);
                 }
                 || ()
             },
@@ -297,19 +383,57 @@ fn App() -> Html {
         let quality = quality.clone();
         let eval_timer = eval_timer.clone();
         let lint_timer = lint_timer.clone();
+        let param_timer = param_timer.clone();
+        let params = params.clone();
+        let latest_params = latest_params.clone();
         Callback::from(move |e: Event| {
             if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
                 let id = sel.value();
                 if let Some(ex) = EXAMPLES.iter().find(|x| x.id == id) {
                     *lint_timer.borrow_mut() = None;
                     *eval_timer.borrow_mut() = None;
+                    *param_timer.borrow_mut() = None;
                     selected_example.set(id);
                     let src = ex.code.to_string();
+                    let parsed = parse_params(&src);
+                    *latest_params.borrow_mut() = parsed.clone();
+                    params.set(parsed);
                     *latest_code.borrow_mut() = src.clone();
                     bridge::set_editor_code(&src);
                     bridge::request_eval(&src, *quality, true);
                 }
             }
+        })
+    };
+
+    let on_param_update = {
+        let latest_code = latest_code.clone();
+        let latest_quality = latest_quality.clone();
+        let latest_params = latest_params.clone();
+        let params = params.clone();
+        let param_timer = param_timer.clone();
+        let eval_timer = eval_timer.clone();
+        Callback::from(move |(name, new_val, is_int): (String, f64, bool)| {
+            if !new_val.is_finite() {
+                return;
+            }
+            let updated = {
+                let cur = latest_code.borrow();
+                update_param_in_script(&cur, &name, new_val, is_int)
+            };
+            *latest_code.borrow_mut() = updated.clone();
+            let parsed = parse_params(&updated);
+            *latest_params.borrow_mut() = parsed.clone();
+            params.set(parsed);
+            bridge::set_editor_code(&updated);
+
+            // Fast 50ms debounce while scrubbing sliders; Worker coalesces cleanly!
+            *eval_timer.borrow_mut() = None;
+            let q = *latest_quality.borrow();
+            let timer = Timeout::new(50, move || {
+                bridge::request_eval(&updated, q, false);
+            });
+            *param_timer.borrow_mut() = Some(timer);
         })
     };
 
@@ -421,8 +545,16 @@ fn App() -> Html {
             <header class="topbar">
                 <div class="topbar-left">
                     <div class="brand">
-                        <span class="brand-dot" />
-                        <span>{"CodeCAD"}</span>
+                        <a
+                            class="brand-link"
+                            href="https://github.com/nricciar/codecad"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="View CodeCAD on GitHub"
+                        >
+                            <span class="brand-dot" />
+                            <span>{"CodeCAD"}</span>
+                        </a>
                         <span class="badge">{"springrep + rhai"}</span>
                     </div>
 
@@ -467,7 +599,7 @@ fn App() -> Html {
                             <span class="status-pill busy">
                                 <span class="spinner-dot" />
                                 <span>{"Building…"}</span>
-                                <button class="cancel-btn" onclick={on_cancel_click} title="Cancel current build">{"✕"}</button>
+                                <button class="cancel-btn" onclick={on_cancel_click.clone()} title="Cancel current build">{"✕"}</button>
                             </span>
                         }
                     } else {
@@ -511,6 +643,13 @@ fn App() -> Html {
                     <div class="bottom-panel">
                         <div class="bottom-tabs">
                             <button
+                                class={classes!("tab-btn", (*active_tab == BottomTab::Params).then_some("active"))}
+                                onclick={{ let t = active_tab.clone(); Callback::from(move |_| t.set(BottomTab::Params)) }}
+                            >
+                                {"Parameters"}
+                                <span class="tab-count">{params.len()}</span>
+                            </button>
+                            <button
                                 class={classes!("tab-btn", (*active_tab == BottomTab::Problems).then_some("active"))}
                                 onclick={{ let t = active_tab.clone(); Callback::from(move |_| t.set(BottomTab::Problems)) }}
                             >
@@ -537,6 +676,71 @@ fn App() -> Html {
 
                         <div class="bottom-body">
                             { match *active_tab {
+                                BottomTab::Params => {
+                                    if params.is_empty() {
+                                        html! {
+                                            <div class="empty-hint">
+                                                {"Add a range comment to any "}
+                                                <code>{"let"}</code>
+                                                {" line to create a live slider, e.g. "}
+                                                <code>{"let width = 60.0; // [20..120, 1] mm"}</code>
+                                            </div>
+                                        }
+                                    } else {
+                                        html! {
+                                            <div class="params-grid">
+                                                { for params.iter().map(|p| {
+                                                    let name_slider = p.name.clone();
+                                                    let name_num = p.name.clone();
+                                                    let is_int = p.is_int;
+                                                    let line = p.line;
+                                                    let on_up_s = on_param_update.clone();
+                                                    let on_up_n = on_param_update.clone();
+                                                    html! {
+                                                        <div class="param-row">
+                                                            <button
+                                                                class="param-name"
+                                                                title="Jump to declaration"
+                                                                onclick={Callback::from(move |_| bridge::jump_to_line(line))}
+                                                            >
+                                                                {&p.name}
+                                                            </button>
+                                                            <input
+                                                                class="param-slider"
+                                                                type="range"
+                                                                min={p.min.to_string()}
+                                                                max={p.max.to_string()}
+                                                                step={p.step.to_string()}
+                                                                value={p.value.to_string()}
+                                                                oninput={Callback::from(move |e: InputEvent| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                    {
+                                                                        on_up_s.emit((name_slider.clone(), v, is_int));
+                                                                    }
+                                                                })}
+                                                            />
+                                                            <input
+                                                                class="param-num"
+                                                                type="number"
+                                                                step={p.step.to_string()}
+                                                                value={cad_core::params::format_param_value(p.value, p.is_int)}
+                                                                onchange={Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                    {
+                                                                        on_up_n.emit((name_num.clone(), v, is_int));
+                                                                    }
+                                                                })}
+                                                            />
+                                                            <span class="param-unit">{&p.unit}</span>
+                                                        </div>
+                                                    }
+                                                }) }
+                                            </div>
+                                        }
+                                    }
+                                }
                                 BottomTab::Problems => {
                                     if diagnostics.is_empty() {
                                         html! { <div class="empty-hint">{"No errors — exact B-rep solid is valid."}</div> }
@@ -566,12 +770,26 @@ fn App() -> Html {
                                         html! {
                                             <div class="face-chips">
                                                 { for face_names.iter().map(|name| {
-                                                    let n = name.clone();
+                                                    let n_click = name.clone();
+                                                    let n_enter = name.clone();
+                                                    let is_active = hovered_face
+                                                        .split(',')
+                                                        .any(|part| part.trim() == name.as_str());
+                                                    let hf_enter = hovered_face.clone();
+                                                    let hf_leave = hovered_face.clone();
                                                     html! {
                                                         <button
-                                                            class="face-chip"
-                                                            title="Click to insert into script"
-                                                            onclick={Callback::from(move |_| bridge::insert_at_cursor(&format!("\"{n}\"")))}
+                                                            class={classes!("face-chip", is_active.then_some("active"))}
+                                                            title="Hover to highlight in 3D · Click to insert into script"
+                                                            onmouseenter={Callback::from(move |_| {
+                                                                bridge::highlight_face_name(&n_enter);
+                                                                hf_enter.set(n_enter.clone());
+                                                            })}
+                                                            onmouseleave={Callback::from(move |_| {
+                                                                bridge::highlight_face_name("");
+                                                                hf_leave.set(String::new());
+                                                            })}
+                                                            onclick={Callback::from(move |_| bridge::insert_at_cursor(&format!("\"{n_click}\"")))}
                                                         >
                                                             {name}
                                                         </button>
@@ -600,7 +818,29 @@ fn App() -> Html {
                 <div class="splitter" onmousedown={on_splitter_down} />
 
                 <section class="right-pane">
-                    <div class="viewport-host" ref={viewport_ref} />
+                    <div
+                        class={classes!("viewport-host", (*show_vp_loader).then_some("viewport-building"))}
+                        ref={viewport_ref}
+                    />
+
+                    { if *show_vp_loader {
+                        let secs = (*build_elapsed_ds as f64) / 10.0;
+                        html! {
+                            <>
+                                <div class="vp-progress-track">
+                                    <div class="vp-progress-bar" />
+                                </div>
+                                <div class="vp-loading-pill">
+                                    <span class="vp-spinner" />
+                                    <span>{"Building geometry…"}</span>
+                                    <span class="vp-elapsed">{format!("{secs:.1}s")}</span>
+                                    <button class="vp-cancel" onclick={on_cancel_click.clone()}>{"Cancel"}</button>
+                                </div>
+                            </>
+                        }
+                    } else {
+                        html! {}
+                    }}
 
                     <div class="viewport-toolbar">
                         <button class="vp-btn" onclick={Callback::from(|_| bridge::set_camera_view("iso"))}>{"Iso"}</button>
@@ -624,7 +864,70 @@ fn App() -> Html {
                             class={classes!("vp-btn", (*show_grid).then_some("active"))}
                             onclick={{ let s = show_grid.clone(); Callback::from(move |_| s.set(!*s)) }}
                         >{"Grid"}</button>
+                        <button
+                            class={classes!("vp-btn", (*clip_enabled).then_some("active"))}
+                            onclick={{ let c = clip_enabled.clone(); Callback::from(move |_| c.set(!*c)) }}
+                            title="Slice model with an interactive X/Y/Z cross-section plane"
+                        >{"Section"}</button>
                     </div>
+
+                    { if *clip_enabled {
+                        let axis_idx = match clip_axis.as_str() {
+                            "x" => 0,
+                            "y" => 1,
+                            _ => 2,
+                        };
+                        let pad = sx.max(sy).max(sz).max(10.0) * 0.04;
+                        let lo = stats.bbox_min[axis_idx] - pad;
+                        let hi = stats.bbox_max[axis_idx] + pad;
+                        let pos_mm = lo + (hi - lo) * (*clip_t);
+                        let slider_val = ((*clip_t) * 1000.0).round() as i32;
+                        html! {
+                            <div class="section-bar">
+                                <div class="axis-group">
+                                    { for ["x", "y", "z"].into_iter().map(|ax| {
+                                        let active = *clip_axis == ax;
+                                        let ca = clip_axis.clone();
+                                        html! {
+                                            <button
+                                                class={classes!("axis-btn", active.then_some("active"))}
+                                                onclick={Callback::from(move |_| ca.set(ax.to_string()))}
+                                            >
+                                                {ax.to_uppercase()}
+                                            </button>
+                                        }
+                                    }) }
+                                </div>
+                                <input
+                                    class="section-slider"
+                                    type="range"
+                                    min="0"
+                                    max="1000"
+                                    value={slider_val.to_string()}
+                                    oninput={{
+                                        let ct = clip_t.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                && let Ok(v) = inp.value().parse::<f64>()
+                                            {
+                                                ct.set((v / 1000.0).clamp(0.0, 1.0));
+                                            }
+                                        })
+                                    }}
+                                />
+                                <span class="section-readout">
+                                    {format!("{} = {:.1} mm", clip_axis.to_uppercase(), pos_mm)}
+                                </span>
+                                <button
+                                    class={classes!("axis-btn", (*clip_flip).then_some("active"))}
+                                    title="Flip kept side of section cut"
+                                    onclick={{ let cf = clip_flip.clone(); Callback::from(move |_| cf.set(!*cf)) }}
+                                >{"⇄"}</button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }}
 
                     { if !hovered_face.is_empty() {
                         html! {

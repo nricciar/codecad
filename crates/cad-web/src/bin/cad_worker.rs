@@ -29,10 +29,7 @@ fn get_bool(obj: &JsValue, key: &str) -> bool {
 }
 
 fn worker_now_ms(scope: &DedicatedWorkerGlobalScope) -> f64 {
-    scope
-        .performance()
-        .map(|p| p.now())
-        .unwrap_or(0.0)
+    scope.performance().map(|p| p.now()).unwrap_or(0.0)
 }
 
 /// Pack a `PartMesh` using flat TypedArrays and register their ArrayBuffers for zero-copy transfer.
@@ -100,8 +97,7 @@ fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
             let diags_json =
                 serde_json::to_string(&res.diagnostics).unwrap_or_else(|_| "[]".into());
             let logs_json = serde_json::to_string(&res.logs).unwrap_or_else(|_| "[]".into());
-            let faces_json =
-                serde_json::to_string(&res.face_names).unwrap_or_else(|_| "[]".into());
+            let faces_json = serde_json::to_string(&res.face_names).unwrap_or_else(|_| "[]".into());
             let stats_json = serde_json::to_string(&res.stats).unwrap_or_else(|_| "{}".into());
 
             set_prop(&resp, "diagnosticsJson", &JsValue::from_str(&diags_json));

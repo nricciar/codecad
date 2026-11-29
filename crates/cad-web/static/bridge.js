@@ -677,6 +677,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     alpha: true,
     powerPreference: "high-performance",
   });
+  renderer.localClippingEnabled = true;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(width, height);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -716,8 +717,51 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   const modelGroup = new THREE.Group();
   scene.add(modelGroup);
 
+  const highlightGroup = new THREE.Group();
+  scene.add(highlightGroup);
+
   const edgeGroup = new THREE.Group();
   scene.add(edgeGroup);
+
+  // Cross-section clipping plane + visual guide frame
+  const clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+  let clipState = { enabled: false, axis: "z", t: 0.5, flip: false };
+
+  const clipGuideGroup = new THREE.Group();
+  clipGuideGroup.visible = false;
+  const clipQuadGeo = new THREE.PlaneGeometry(1, 1);
+  const clipQuadMat = new THREE.MeshBasicMaterial({
+    color: 0x4e9af1,
+    transparent: true,
+    opacity: 0.08,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const clipQuad = new THREE.Mesh(clipQuadGeo, clipQuadMat);
+  const clipBorderGeo = new THREE.EdgesGeometry(clipQuadGeo);
+  const clipBorderMat = new THREE.LineBasicMaterial({
+    color: 0x60a5fa,
+    transparent: true,
+    opacity: 0.55,
+  });
+  const clipBorder = new THREE.LineSegments(clipBorderGeo, clipBorderMat);
+  clipGuideGroup.add(clipQuad);
+  clipGuideGroup.add(clipBorder);
+  scene.add(clipGuideGroup);
+
+  const highlightMat = new THREE.MeshStandardMaterial({
+    color: 0x99ccff,
+    emissive: 0x3b82f6,
+    emissiveIntensity: 0.22,
+    roughness: 0.32,
+    metalness: 0.08,
+    transparent: true,
+    opacity: 0.55,
+    polygonOffset: true,
+    polygonOffsetFactor: -2.0,
+    polygonOffsetUnits: -2.0,
+    side: THREE.DoubleSide,
+  });
 
   // Render-on-demand loop: only runs while camera is moving/damping or scene changes
   let rafId = 0;
@@ -764,12 +808,76 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let downPos = null;
-  let lastHover = "";
+  let lastHoverKey = "";
   let hoverRaf = 0;
   let pendingPointerEv = null;
   let opts = { showEdges: true, xray: false, wireframe: false, showGrid: true };
   let hasFramedOnce = false;
   let currentBounds = new THREE.Box3();
+
+  function clearHighlight() {
+    if (highlightGroup.children.length === 0) return;
+    for (const obj of [...highlightGroup.children]) {
+      obj.geometry.dispose();
+      highlightGroup.remove(obj);
+    }
+    requestRender();
+  }
+
+  function addHighlightOverlay(srcMesh, triIndices) {
+    if (!triIndices || triIndices.length === 0) return;
+    const geo = new THREE.BufferGeometry();
+    // Share vertex position/normal buffers directly (zero vertex copy)
+    geo.setAttribute("position", srcMesh.geometry.getAttribute("position"));
+    geo.setAttribute("normal", srcMesh.geometry.getAttribute("normal"));
+    geo.setIndex(new THREE.BufferAttribute(triIndices, 1));
+    highlightGroup.add(new THREE.Mesh(geo, highlightMat));
+  }
+
+  function highlightExactFace(srcMesh, labelIdx) {
+    clearHighlight();
+    if (!srcMesh || labelIdx == null) return;
+    const map = srcMesh.userData.triIndicesByLabel;
+    const indices = map ? map.get(labelIdx) : null;
+    if (indices && indices.length > 0) {
+      addHighlightOverlay(srcMesh, indices);
+      requestRender();
+    }
+  }
+
+  function highlightByFaceName(faceName) {
+    clearHighlight();
+    if (!faceName) return;
+    const target = faceName.trim();
+    let any = false;
+    for (const mesh of modelGroup.children) {
+      const ud = mesh.userData;
+      if (!ud || !ud.faceLabels || !ud.triIndicesByLabel) continue;
+      const matchedChunks = [];
+      let totalLen = 0;
+      for (let i = 0; i < ud.faceLabels.length; i++) {
+        const names = ud.faceLabels[i].split(",").map((s) => s.trim());
+        if (names.includes(target)) {
+          const chunk = ud.triIndicesByLabel.get(i);
+          if (chunk && chunk.length > 0) {
+            matchedChunks.push(chunk);
+            totalLen += chunk.length;
+          }
+        }
+      }
+      if (totalLen > 0) {
+        const merged = new Uint32Array(totalLen);
+        let off = 0;
+        for (const c of matchedChunks) {
+          merged.set(c, off);
+          off += c.length;
+        }
+        addHighlightOverlay(mesh, merged);
+        any = true;
+      }
+    }
+    if (any) requestRender();
+  }
 
   function pickFace(ev) {
     if (modelGroup.children.length === 0) return null;
@@ -779,12 +887,16 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     raycaster.setFromCamera(pointer, camera);
     const hits = raycaster.intersectObjects(modelGroup.children, false);
     if (hits.length === 0) return null;
-    const hit = hits[0];
+    // Skip hits on the clipped-away side so users can pick internal cavity faces through a section cut!
+    const hit = clipState.enabled
+      ? hits.find((h) => clipPlane.distanceToPoint(h.point) >= -1e-4)
+      : hits[0];
+    if (!hit) return null;
     const ud = hit.object.userData;
     if (!ud || hit.faceIndex == null) return null;
     const labelIdx = ud.triFaceIdx[hit.faceIndex];
     const faceName = ud.faceLabels[labelIdx] || "";
-    return { partName: ud.partName, faceName };
+    return { mesh: hit.object, labelIdx, partName: ud.partName, faceName };
   }
 
   const onPointerMove = (ev) => {
@@ -795,10 +907,16 @@ function mountViewport(container, onFaceHover, onFaceClick) {
         hoverRaf = 0;
         if (!pendingPointerEv || isInteracting) return;
         const hit = pickFace(pendingPointerEv);
-        const text = hit ? hit.faceName : "";
-        if (text !== lastHover) {
-          lastHover = text;
+        const key = hit ? `${hit.mesh.id}:${hit.labelIdx}` : "";
+        if (key !== lastHoverKey) {
+          lastHoverKey = key;
+          const text = hit ? hit.faceName : "";
           renderer.domElement.style.cursor = text ? "pointer" : "grab";
+          if (hit) {
+            highlightExactFace(hit.mesh, hit.labelIdx);
+          } else {
+            clearHighlight();
+          }
           if (onFaceHover) onFaceHover(text);
         }
       });
@@ -807,8 +925,9 @@ function mountViewport(container, onFaceHover, onFaceClick) {
 
   const onPointerLeave = () => {
     pendingPointerEv = null;
-    if (lastHover !== "") {
-      lastHover = "";
+    if (lastHoverKey !== "") {
+      lastHoverKey = "";
+      clearHighlight();
       if (onFaceHover) onFaceHover("");
     }
   };
@@ -861,23 +980,75 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     requestRender();
   }
 
+  function updateClipPlaneGeometry() {
+    if (!clipState.enabled || currentBounds.isEmpty()) {
+      clipGuideGroup.visible = false;
+      return;
+    }
+
+    const min = currentBounds.min;
+    const max = currentBounds.max;
+    const size = currentBounds.getSize(new THREE.Vector3());
+    const center = currentBounds.getCenter(new THREE.Vector3());
+    const pad = Math.max(size.x, size.y, size.z, 10) * 0.04;
+    const sign = clipState.flip ? 1 : -1;
+
+    let pos = 0;
+    if (clipState.axis === "x") {
+      pos = THREE.MathUtils.lerp(min.x - pad, max.x + pad, clipState.t);
+      clipPlane.set(new THREE.Vector3(sign, 0, 0), -sign * pos);
+      clipGuideGroup.position.set(pos, center.y, center.z);
+      clipGuideGroup.rotation.set(0, Math.PI / 2, 0);
+      clipGuideGroup.scale.set(Math.max(size.z * 1.25, 16), Math.max(size.y * 1.25, 16), 1);
+    } else if (clipState.axis === "y") {
+      pos = THREE.MathUtils.lerp(min.y - pad, max.y + pad, clipState.t);
+      clipPlane.set(new THREE.Vector3(0, sign, 0), -sign * pos);
+      clipGuideGroup.position.set(center.x, pos, center.z);
+      clipGuideGroup.rotation.set(Math.PI / 2, 0, 0);
+      clipGuideGroup.scale.set(Math.max(size.x * 1.25, 16), Math.max(size.z * 1.25, 16), 1);
+    } else {
+      pos = THREE.MathUtils.lerp(min.z - pad, max.z + pad, clipState.t);
+      clipPlane.set(new THREE.Vector3(0, 0, sign), -sign * pos);
+      clipGuideGroup.position.set(center.x, center.y, pos);
+      clipGuideGroup.rotation.set(0, 0, 0);
+      clipGuideGroup.scale.set(Math.max(size.x * 1.25, 16), Math.max(size.y * 1.25, 16), 1);
+    }
+    clipGuideGroup.visible = true;
+  }
+
   function applyOptions() {
     edgeGroup.visible = opts.showEdges;
     grid.visible = opts.showGrid;
     axes.visible = opts.showGrid;
+
+    const planes = clipState.enabled ? [clipPlane] : [];
+    highlightMat.clippingPlanes = planes;
+    highlightMat.needsUpdate = true;
+
     for (const mesh of modelGroup.children) {
       if (mesh.material) {
         mesh.material.wireframe = opts.wireframe;
         mesh.material.transparent = opts.xray;
         mesh.material.opacity = opts.xray ? 0.42 : 1.0;
         mesh.material.depthWrite = !opts.xray;
+        mesh.material.clippingPlanes = planes;
+        mesh.material.side = clipState.enabled ? THREE.DoubleSide : THREE.FrontSide;
         mesh.material.needsUpdate = true;
       }
     }
+    for (const line of edgeGroup.children) {
+      if (line.material) {
+        line.material.clippingPlanes = planes;
+        line.material.needsUpdate = true;
+      }
+    }
+    updateClipPlaneGeometry();
     requestRender();
   }
 
   function clearMeshes() {
+    clearHighlight();
+    lastHoverKey = "";
     for (const obj of [...modelGroup.children]) {
       obj.geometry.dispose();
       obj.material.dispose();
@@ -915,11 +1086,36 @@ function mountViewport(container, onFaceHover, onFaceClick) {
         polygonOffsetUnits: 1.0,
       });
 
+      // Pre-group triangle vertex indices by B-rep face labelIdx for O(1) hover highlighting
+      const triFaceIdx = p.tri_face_idx || [];
+      const counts = new Map();
+      for (let t = 0; t < triFaceIdx.length; t++) {
+        const lid = triFaceIdx[t];
+        counts.set(lid, (counts.get(lid) || 0) + 3);
+      }
+      const triIndicesByLabel = new Map();
+      const offsets = new Map();
+      for (const [lid, cnt] of counts.entries()) {
+        triIndicesByLabel.set(lid, new Uint32Array(cnt));
+        offsets.set(lid, 0);
+      }
+      for (let t = 0; t < triFaceIdx.length; t++) {
+        const lid = triFaceIdx[t];
+        const dst = triIndicesByLabel.get(lid);
+        const off = offsets.get(lid);
+        const base = t * 3;
+        dst[off] = idxArr[base];
+        dst[off + 1] = idxArr[base + 1];
+        dst[off + 2] = idxArr[base + 2];
+        offsets.set(lid, off + 3);
+      }
+
       const mesh = new THREE.Mesh(geo, mat);
       mesh.userData = {
         partName: p.name,
         faceLabels: p.face_labels || [],
-        triFaceIdx: p.tri_face_idx || [],
+        triFaceIdx,
+        triIndicesByLabel,
       };
       modelGroup.add(mesh);
 
@@ -957,6 +1153,16 @@ function mountViewport(container, onFaceHover, onFaceClick) {
 
   vpState = {
     updateParts,
+    highlightFaceName: highlightByFaceName,
+    setClipPlane(enabled, axis, t, flip) {
+      clipState = {
+        enabled: !!enabled,
+        axis: axis || "z",
+        t: Number.isFinite(t) ? t : 0.5,
+        flip: !!flip,
+      };
+      applyOptions();
+    },
     setView(mode) {
       if (mode === "iso") fitCamera([1, -1.15, 0.85]);
       else if (mode === "top") fitCamera([0.001, -0.001, 1]);
@@ -977,6 +1183,11 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       clearMeshes();
+      highlightMat.dispose();
+      clipQuadGeo.dispose();
+      clipQuadMat.dispose();
+      clipBorderGeo.dispose();
+      clipBorderMat.dispose();
       controls.dispose();
       renderer.dispose();
     },
@@ -996,6 +1207,12 @@ window.CodeCadBridge = {
   insertAtCursor,
   jumpToLine,
   mountViewport,
+  highlightFaceName(name) {
+    if (vpState) vpState.highlightFaceName(name || "");
+  },
+  setClipPlane(enabled, axis, t, flip) {
+    if (vpState) vpState.setClipPlane(enabled, axis, t, flip);
+  },
   setCameraView(mode) {
     if (vpState) vpState.setView(mode);
   },

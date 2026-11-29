@@ -42,10 +42,7 @@ pub fn to_vec2(val: Dynamic) -> RhaiResult<Vec2> {
     if let Some(arr) = val.clone().try_cast::<Array>()
         && arr.len() == 2
     {
-        return Ok(Vec2::new(
-            to_f64(arr[0].clone())?,
-            to_f64(arr[1].clone())?,
-        ));
+        return Ok(Vec2::new(to_f64(arr[0].clone())?, to_f64(arr[1].clone())?));
     }
     Err(cad_err(format!(
         "expected vec2 or [x, y], got {}",

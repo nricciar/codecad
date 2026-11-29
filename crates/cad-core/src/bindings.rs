@@ -143,8 +143,7 @@ mod math_mod {
     /// Build a coordinate Frame from `origin`, `z_normal`, and `x_hint` (each vec3 or [x,y,z]).
     #[rhai_fn(return_raw)]
     pub fn frame(origin: Dynamic, z_dir: Dynamic, x_hint: Dynamic) -> RhaiResult<CadFrame> {
-        let f = Frame::new(to_vec3(origin)?, to_vec3(z_dir)?, to_vec3(x_hint)?)
-            .map_err(cad_err)?;
+        let f = Frame::new(to_vec3(origin)?, to_vec3(z_dir)?, to_vec3(x_hint)?).map_err(cad_err)?;
         Ok(CadFrame(f))
     }
 
@@ -163,9 +162,11 @@ mod math_mod {
         dy: Dynamic,
         dz: Dynamic,
     ) -> RhaiResult<CadFrame> {
-        Ok(CadFrame(
-            f.0.translated(Vec3::new(to_f64(dx)?, to_f64(dy)?, to_f64(dz)?)),
-        ))
+        Ok(CadFrame(f.0.translated(Vec3::new(
+            to_f64(dx)?,
+            to_f64(dy)?,
+            to_f64(dz)?,
+        ))))
     }
 
     /// Offset a Frame along its own local Z normal by `dist`.
@@ -226,7 +227,11 @@ mod profile_mod {
 
     /// Rounded rectangle 2D profile centered at the origin with corner radius `r`.
     #[rhai_fn(return_raw)]
-    pub fn rounded_rect(width: Dynamic, height: Dynamic, radius: Dynamic) -> RhaiResult<CadProfile> {
+    pub fn rounded_rect(
+        width: Dynamic,
+        height: Dynamic,
+        radius: Dynamic,
+    ) -> RhaiResult<CadProfile> {
         let (w, h, r) = (to_f64(width)?, to_f64(height)?, to_f64(radius)?);
         if w <= 0.0 || h <= 0.0 {
             return Err(cad_err("rounded_rect width and height must be positive"));
@@ -338,10 +343,7 @@ mod profile_mod {
 
     /// Add an inner hole profile (e.g. a circle or rect) to a 2D Profile before extruding.
     #[rhai_fn(name = "with_hole", return_raw)]
-    pub fn profile_with_hole(
-        outer: &mut CadProfile,
-        hole: CadProfile,
-    ) -> RhaiResult<CadProfile> {
+    pub fn profile_with_hole(outer: &mut CadProfile, hole: CadProfile) -> RhaiResult<CadProfile> {
         let p = (*outer.0).clone().with_holes(hole.0.loops.clone());
         Ok(CadProfile(Arc::new(p)))
     }
@@ -353,11 +355,7 @@ mod profile_mod {
 
     /// Move sketch pen to `(x, y)` to begin the outline.
     #[rhai_fn(name = "move_to", return_raw)]
-    pub fn sketch_move_to(
-        sk: &mut CadSketch,
-        x: Dynamic,
-        y: Dynamic,
-    ) -> RhaiResult<CadSketch> {
+    pub fn sketch_move_to(sk: &mut CadSketch, x: Dynamic, y: Dynamic) -> RhaiResult<CadSketch> {
         let p = Vec2::new(to_f64(x)?, to_f64(y)?);
         let mut next = sk.clone();
         next.cursor = Some(p);
@@ -467,12 +465,7 @@ mod profile_mod {
 mod primitive_mod {
     /// Axis-aligned box `(sx, sy, sz)` centered in XY, resting on Z=0..sz.
     #[rhai_fn(return_raw)]
-    pub fn block(
-        sx: Dynamic,
-        sy: Dynamic,
-        sz: Dynamic,
-        tag: &str,
-    ) -> RhaiResult<CadSolid> {
+    pub fn block(sx: Dynamic, sy: Dynamic, sz: Dynamic, tag: &str) -> RhaiResult<CadSolid> {
         let s = primitive::block(
             &Frame::WORLD,
             Vec3::new(to_f64(sx)?, to_f64(sy)?, to_f64(sz)?),
@@ -563,8 +556,7 @@ mod primitive_mod {
         minor: Dynamic,
         tag: &str,
     ) -> RhaiResult<CadSolid> {
-        let s = primitive::torus(&frame.0, to_f64(major)?, to_f64(minor)?, tag)
-            .map_err(cad_err)?;
+        let s = primitive::torus(&frame.0, to_f64(major)?, to_f64(minor)?, tag).map_err(cad_err)?;
         Ok(CadSolid(Arc::new(s)))
     }
 
@@ -617,8 +609,7 @@ mod sweep_mod {
         height: Dynamic,
         tag: &str,
     ) -> RhaiResult<CadSolid> {
-        let s = sweep::extrude(&profile.0, &Frame::WORLD, to_f64(height)?, tag)
-            .map_err(cad_err)?;
+        let s = sweep::extrude(&profile.0, &Frame::WORLD, to_f64(height)?, tag).map_err(cad_err)?;
         Ok(CadSolid(Arc::new(s)))
     }
 
@@ -702,9 +693,9 @@ mod sweep_mod {
     ) -> RhaiResult<CadSolid> {
         let mut parsed = Vec::with_capacity(legs.len());
         for item in legs {
-            let l = item
-                .try_cast::<CadLeg>()
-                .ok_or_else(|| cad_err("sweep_legs expects an array of leg_line/leg_arc/leg_miter"))?;
+            let l = item.try_cast::<CadLeg>().ok_or_else(|| {
+                cad_err("sweep_legs expects an array of leg_line/leg_arc/leg_miter")
+            })?;
             parsed.push(l.0);
         }
         let s = sweep::along(&profile.0, &frame.0, &parsed, tag).map_err(cad_err)?;
@@ -869,8 +860,8 @@ mod boolean_mod {
         origin: Dynamic,
         normal: Dynamic,
     ) -> RhaiResult<CadSolid> {
-        let (pos, _neg) = boolean::split(&solid.0, to_vec3(origin)?, to_vec3(normal)?)
-            .map_err(cad_err)?;
+        let (pos, _neg) =
+            boolean::split(&solid.0, to_vec3(origin)?, to_vec3(normal)?).map_err(cad_err)?;
         Ok(CadSolid(Arc::new(pos)))
     }
 
@@ -881,8 +872,8 @@ mod boolean_mod {
         origin: Dynamic,
         normal: Dynamic,
     ) -> RhaiResult<Array> {
-        let (pos, neg) = boolean::split(&solid.0, to_vec3(origin)?, to_vec3(normal)?)
-            .map_err(cad_err)?;
+        let (pos, neg) =
+            boolean::split(&solid.0, to_vec3(origin)?, to_vec3(normal)?).map_err(cad_err)?;
         Ok(vec![
             Dynamic::from(CadSolid(Arc::new(pos))),
             Dynamic::from(CadSolid(Arc::new(neg))),
@@ -1083,8 +1074,8 @@ mod modify_mod {
         tag: &str,
     ) -> RhaiResult<CadSolid> {
         let ids = resolve_faces(solid, open_faces)?;
-        let out = edit::shell(&solid.0, &ids, to_f64(thickness)?, Wall::Inward, tag)
-            .map_err(cad_err)?;
+        let out =
+            edit::shell(&solid.0, &ids, to_f64(thickness)?, Wall::Inward, tag).map_err(cad_err)?;
         Ok(CadSolid(Arc::new(out)))
     }
 
@@ -1097,8 +1088,8 @@ mod modify_mod {
         tag: &str,
     ) -> RhaiResult<CadSolid> {
         let ids = resolve_faces(solid, open_faces)?;
-        let out = edit::shell(&solid.0, &ids, to_f64(thickness)?, Wall::Outward, tag)
-            .map_err(cad_err)?;
+        let out =
+            edit::shell(&solid.0, &ids, to_f64(thickness)?, Wall::Outward, tag).map_err(cad_err)?;
         Ok(CadSolid(Arc::new(out)))
     }
 

@@ -50,6 +50,12 @@ extern "C" {
         on_face_click: &Closure<dyn FnMut(String)>,
     );
 
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = highlightFaceName)]
+    pub fn highlight_face_name(name: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setClipPlane)]
+    pub fn set_clip_plane(enabled: bool, axis: &str, t: f64, flip: bool);
+
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCameraView)]
     pub fn set_camera_view(mode: &str);
 
