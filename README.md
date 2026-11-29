@@ -4,6 +4,8 @@ A browser-native, OpenSCAD-inspired parametric CAD playground powered by **`spri
 
 ![Screenshot](docs/screenshot.png)
 
+Demo: https://nricciar.github.io/codecad/
+
 ## Running locally
 
 ```bash
