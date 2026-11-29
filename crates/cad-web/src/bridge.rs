@@ -1,0 +1,85 @@
+use wasm_bindgen::{JsCast, JsValue, prelude::*};
+use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = mountEditor)]
+    pub fn mount_editor(
+        container: &web_sys::Element,
+        initial_code: &str,
+        api_docs_json: &str,
+        on_change: &Closure<dyn FnMut(String)>,
+        on_run: &Closure<dyn FnMut()>,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setEditorCode)]
+    pub fn set_editor_code(code: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setEditorDiagnostics)]
+    pub fn set_editor_diagnostics(diags_json: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setLiveFaceNames)]
+    pub fn set_live_face_names(names_json: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = insertAtCursor)]
+    pub fn insert_at_cursor(text: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = jumpToLine)]
+    pub fn jump_to_line(line: usize);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = mountViewport)]
+    pub fn mount_viewport(
+        container: &web_sys::Element,
+        on_face_hover: &Closure<dyn FnMut(String)>,
+        on_face_click: &Closure<dyn FnMut(String)>,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = updateScene)]
+    pub fn update_scene(parts: JsValue, auto_fit: bool);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCameraView)]
+    pub fn set_camera_view(mode: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setViewportOptions)]
+    pub fn set_viewport_options(edges: bool, xray: bool, wireframe: bool, grid: bool);
+}
+
+pub fn is_bridge_ready() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    js_sys::Reflect::get(&win, &JsValue::from_str("CodeCadBridge"))
+        .map(|v| !v.is_undefined() && !v.is_null())
+        .unwrap_or(false)
+}
+
+pub fn now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or(0.0)
+}
+
+pub fn download_text_file(filename: &str, content: &str, mime: &str) {
+    let Some(win) = web_sys::window() else { return };
+    let Some(doc) = win.document() else { return };
+
+    let parts = js_sys::Array::of1(&JsValue::from_str(content));
+    let bag = BlobPropertyBag::new();
+    bag.set_type(mime);
+
+    let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag) else {
+        return;
+    };
+    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    if let Ok(el) = doc.create_element("a")
+        && let Ok(a) = el.dyn_into::<HtmlAnchorElement>()
+    {
+        a.set_href(&url);
+        a.set_download(filename);
+        a.click();
+    }
+    let _ = Url::revoke_object_url(&url);
+}

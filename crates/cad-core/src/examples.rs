@@ -1,0 +1,227 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExampleScript {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub code: &'static str,
+}
+
+pub const EXAMPLES: &[ExampleScript] = &[
+    ExampleScript {
+        id: "bracket",
+        title: "Filleted Bracket",
+        description: "Rounded plate, central bore, mounting holes & named-edge fillets",
+        code: r##"// Parametric Mounting Bracket
+// Tip: hover any 3D face to inspect its springrep name,
+// and click a face to insert its name at your cursor!
+
+let width   = 68.0;
+let depth   = 44.0;
+let thick   = 8.0;
+let bore_d  = 22.0;
+let corner  = 6.0;
+
+// Base plate from a rounded rectangle profile
+let plate = rounded_rect(width, depth, corner).extrude(thick, "plate");
+
+// Central bore (cutting slightly past top & bottom)
+let below = xy().translate(0, 0, -1);
+let bore  = circle(bore_d).extrude(below, thick + 2, "bore");
+
+// 4 corner mounting holes using a Rhai loop
+let holes = [];
+let hx = width / 2.0 - 9.0;
+let hy = depth / 2.0 - 9.0;
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        let hole = circle(5.5)
+            .extrude(below, thick + 2, "mount")
+            .translate(sx * hx, sy * hy, 0);
+        holes.push(hole);
+    }
+}
+
+// Raised boss collar around the bore
+let boss = circle(bore_d + 10.0)
+    .with_hole(circle(bore_d))
+    .extrude(xy().translate(0, 0, thick), 5.0, "boss");
+
+// Combine with exact B-rep booleans & named-edge fillets
+let part = diff_all(plate + boss, [bore] + holes)
+    .fillet(["boss.end", "boss.side"], 1.5, "boss_round")
+    .fillet(["plate.end", "boss.side"], 2.0, "neck")
+    .chamfer(["plate.start", "bore.side"], 1.2, "lead_in");
+
+print(`Volume: ${part.volume()} mm³`);
+print(`Faces:  ${part.face_count()}`);
+
+part
+"##,
+    },
+    ExampleScript {
+        id: "enclosure",
+        title: "Shelled Enclosure",
+        description: "Hollowed housing with internal standoffs and color-coded lid",
+        code: r##"// Two-Part Electronics Enclosure
+// Uses shell(), named face selection, and multi-part show()
+
+let w = 72.0;
+let d = 50.0;
+let h = 24.0;
+let wall = 2.5;
+
+// Outer body shelled inward through its top face ("body.end")
+let body = rounded_rect(w, d, 7.0)
+    .extrude(h, "body")
+    .shell("body.end", wall, "cavity");
+
+// Side USB cutout on the +X wall
+let port_frame = yz().translate(w / 2.0 - wall - 2.0, 0, 10.0);
+let usb = rounded_rect(12.0, 6.5, 2.0).extrude(port_frame, wall + 6.0, "usb");
+let body = body - usb;
+
+// 4 internal PCB standoffs
+let bosses = [];
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        let post = cylinder(3.6, 8.0, "post")
+            .translate(sx * (w / 2.0 - 9.0), sy * (d / 2.0 - 9.0), wall);
+        bosses.push(post);
+    }
+}
+let base = union_all([body] + bosses);
+
+// Floating lid above the enclosure to show multi-part assembly
+let lid_plate = rounded_rect(w, d, 7.0).extrude(3.0, "lid");
+let lid_lip   = rounded_rect(w - 2.0 * wall - 0.6, d - 2.0 * wall - 0.6, 4.5)
+    .with_hole(rounded_rect(w - 2.0 * wall - 4.0, d - 2.0 * wall - 4.0, 3.0))
+    .extrude(xy().translate(0, 0, -2.5), 2.5, "lip");
+let lid = (lid_plate + lid_lip).translate(0, 0, h + 10.0);
+
+show_named(base, "enclosure_base", "#4b8ec8");
+show_named(lid,  "enclosure_lid",  "#e08b49");
+"##,
+    },
+    ExampleScript {
+        id: "loft_nozzle",
+        title: "Lofted Nozzle",
+        description: "Smooth multi-section B-spline loft hollowed with shell()",
+        code: r##"// Smooth Multi-Section Lofted Nozzle
+// Blends a square flange into a circular throat and flared outlet
+
+let outer = loft([
+    section(rounded_rect(44, 44, 8), xy()),
+    section(circle(26),              xy().translate(0, 0, 26)),
+    section(circle(20),              xy().translate(0, 0, 44)),
+    section(circle(32),              xy().translate(0, 0, 64)),
+], "outer");
+
+let inner = loft([
+    section(rounded_rect(38, 38, 6), xy().translate(0, 0, -1)),
+    section(circle(21),              xy().translate(0, 0, 26)),
+    section(circle(15.5),            xy().translate(0, 0, 44)),
+    section(circle(27.5),            xy().translate(0, 0, 65)),
+], "inner");
+
+let nozzle = outer - inner;
+
+// Add a mounting flange at the base
+let flange = rounded_rect(58, 58, 9)
+    .with_hole(rounded_rect(38, 38, 6))
+    .extrude(5.0, "flange");
+
+let holes = [];
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        holes.push(
+            cylinder(2.6, 8.0, "bolt")
+                .translate(sx * 22.0, sy * 22.0, -1.0)
+        );
+    }
+}
+
+let part = diff_all(nozzle + flange, holes);
+print(`Exact volume: ${part.volume()} mm³`);
+part
+"##,
+    },
+    ExampleScript {
+        id: "helix_pipe",
+        title: "Helical Spring & Pipe",
+        description: "Exact helical sweep + multi-leg bent pipe showcase",
+        code: r##"// Exact Helical Coil Spring + Bent Pipe Assembly
+// Both swept from analytic profiles along exact 3D paths
+
+// 1. Helical spring: circle on XZ plane offset by coil radius
+let coil_r = 16.0;
+let wire_d = 4.2;
+let spring_frame = xz().translate(coil_r, 0, 0);
+let spring = circle(wire_d)
+    .helix(spring_frame, [0, 0, 0], [0, 0, 1], 9.0, 4.5, "spring");
+
+// 2. Bent pipe swept along straight + arc legs
+let pipe_profile = circle(10.0).with_hole(circle(6.8));
+let pipe = pipe_profile.sweep_legs(
+    xy().translate(-36, 0, 0),
+    [
+        leg_line(22),
+        leg_arc(14, 90, [0, 1, 0]),
+        leg_line(20),
+        leg_arc(12, 90, [0, 0, 1]),
+        leg_line(18),
+    ],
+    "pipe"
+);
+
+show_named(spring, "coil_spring", "#d4b44a");
+show_named(pipe,   "bent_pipe",   "#58b38a");
+"##,
+    },
+    ExampleScript {
+        id: "hub_assembly",
+        title: "Flanged Rotor Hub",
+        description: "Polar loops, revolved profile, keyway & colored assembly",
+        code: r##"// Parametric Rotor Hub & Shaft Assembly
+// Demonstrates sketch(), revolve(), polar loops, and show_named()
+
+// Revolved stepped hub profile in the XZ plane
+let hub_profile = sketch()
+    .move_to(8, 0)
+    .line_to(32, 0,  "bottom")
+    .line_to(32, 8,  "flange_od")
+    .line_to(18, 10, "taper")
+    .line_to(18, 26, "boss_od")
+    .line_to(8,  26, "top")
+    .close();
+
+let hub = hub_profile.revolve(xz(), [0, 0, 0], [0, 0, 1], 360, "hub");
+
+// Keyway slot in the bore + 6 bolt holes on a 25 mm pitch radius
+let cutters = [
+    block(4.5, 4.5, 30.0, "keyway").translate(0, 8.5, -2)
+];
+
+let n_bolts = 6;
+let pcd_r = 25.0;
+for i in 0..n_bolts {
+    let angle = i * (360.0 / n_bolts);
+    let bolt = cylinder(2.6, 14.0, "bolt")
+        .translate(pcd_r, 0, -2)
+        .rotate_z(angle);
+    cutters.push(bolt);
+}
+
+let hub = diff_all(hub, cutters);
+
+// Matching steel shaft passing through the hub
+let shaft = cylinder(7.9, 46.0, "shaft")
+    .translate(0, 0, -10)
+    .chamfer(["shaft.end", "shaft.side"], 1.2, "tip");
+
+show_named(hub,   "rotor_hub",   "#5b9bd5");
+show_named(shaft, "drive_shaft", "#c96b8c");
+"##,
+    },
+];

@@ -1,0 +1,16 @@
+[package]
+name = "springrep"
+version = "2.1.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "An exact boundary-representation geometry kernel, in safe Rust"
+repository = "https://github.com/springcraft-ai/springrep"
+homepage = "https://springcraft-ai.github.io/springrep/"
+exclude = ["site"]
+
+[dependencies]
+
+# The tests build helical gears and blends: unoptimised they take minutes. Level 1 is nearly as
+# fast as 3 and compiles quicker.
+[profile.dev]
+opt-level = 1

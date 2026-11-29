@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CodeCAD — Rhai + springrep Studio</title>
+  <link data-trunk rel="css" href="static/style.css" />
+  <link data-trunk rel="copy-file" href="static/bridge.js" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://esm.sh/three@0.170.0",
+      "three/addons/": "https://esm.sh/three@0.170.0/examples/jsm/",
+      "@codemirror/state": "https://esm.sh/@codemirror/state@6",
+      "@codemirror/view": "https://esm.sh/@codemirror/view@6?external=@codemirror/state",
+      "@codemirror/language": "https://esm.sh/@codemirror/language@6?external=@codemirror/state,@codemirror/view",
+      "@codemirror/autocomplete": "https://esm.sh/@codemirror/autocomplete@6?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lint": "https://esm.sh/@codemirror/lint@6?external=@codemirror/state,@codemirror/view",
+      "@codemirror/lang-rust": "https://esm.sh/@codemirror/lang-rust@6?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/theme-one-dark": "https://esm.sh/@codemirror/theme-one-dark@6?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "codemirror": "https://esm.sh/codemirror@6?external=@codemirror/state,@codemirror/view,@codemirror/language,@codemirror/autocomplete,@codemirror/lint"
+    }
+  }
+  </script>
+  <script type="module" src="/bridge.js"></script>
+</head>
+<body>
+  <link data-trunk rel="rust" data-wasm-opt="0" />
+</body>
+</html>

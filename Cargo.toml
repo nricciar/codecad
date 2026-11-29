@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cad-core",
+    "crates/cad-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Keep exact B-rep kernel math fast even in debug/dev builds & `trunk serve`
+[profile.dev.package.springrep]
+opt-level = 3
+
+[profile.dev.package.rhai]
+opt-level = 2
+
+# Patch springrep v2.1.1 so `blend::fillet`/`chamfer` don't call std::time::Instant::now() on wasm32
+[patch.crates-io]
+springrep = { path = "vendor/springrep" }
