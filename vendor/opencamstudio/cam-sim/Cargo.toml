@@ -1,0 +1,16 @@
+[package]
+name = "cam-sim"
+description = "OpenCAMStudio — material-removal simulation and toolpath verification"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Andreas Bertsatos <abertsatos@biol.uoa.gr>"]
+repository = "https://github.com/pr0m1th3as/OpenCAMStudio"
+
+[dependencies]
+cam-cldata = { path = "../cam-cldata" }
+cam-geo = { path = "../cam-geo" }
+
+[dev-dependencies]
+cam-model = { path = "../cam-model" }
+cam-toolpath = { path = "../cam-toolpath" }

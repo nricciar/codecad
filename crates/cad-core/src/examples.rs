@@ -354,4 +354,260 @@ let brick = union_all(parts);
 show_named(brick, `brick_${studs_x}x${studs_y}`, "#d93829");
 "##,
     },
+    ExampleScript {
+        id: "cam_fixture_plate",
+        title: "[CAM] Pocketed Fixture Plate",
+        description: "2.5D CNC workflow: face stock, adaptive pocket, peck-drill holes, contour & chamfer",
+        code: r##"// [CAM] Pocketed Fixture Plate
+// Switch to CAM View (top bar) to simulate subtractive milling & export G-code!
+
+let width   = 76.0; // [56..110, 2] mm
+let depth   = 52.0; // [40..80, 2] mm
+let thick   = 10.0; // [6..18, 1] mm
+let pock_d  = 5.0;  // [2..10, 0.5] mm
+let corner  = 6.0;  // [2..12, 1] mm
+
+// 1. Exact B-rep CAD part
+let plate  = rounded_rect(width, depth, corner).extrude(thick, "plate");
+let pocket = rounded_rect(width - 30.0, depth - 24.0, 5.0)
+    .extrude(xy().translate(0, 0, thick - pock_d), pock_d + 1.0, "pocket");
+
+let holes = [];
+let hx = width / 2.0 - 8.5;
+let hy = depth / 2.0 - 8.5;
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        holes.push(
+            circle_at(sx * hx, sy * hy, 5.2)
+                .extrude(xy().translate(0, 0, -1.0), thick + 2.0, "mount")
+        );
+    }
+}
+
+let top_edges = [];
+for s in ["bottom", "br", "right", "tr", "top", "tl", "left", "bl"] {
+    top_edges.push(["plate.end", `plate.${s}`]);
+}
+let part = diff_all(plate - pocket, holes)
+    .chamfer(top_edges, 0.8, "bevel");
+show_named(part, "fixture_plate", "#5b9bd5");
+
+// 2. Code-first 3-axis CAM operations (parametric with the CAD part!)
+let em6   = end_mill(6.0, #{ rpm: 12000, feed: 950, plunge: 300 });
+let drill = drill_bit(5.2, #{ rpm: 4500, feed: 240 });
+let cham  = chamfer_mill(6.0, 90, #{ rpm: 12000, feed: 650 });
+
+let job = cam_job(part, #{
+    name: "Fixture Plate",
+    stock_margin: 4.0,
+    stock_top: 1.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "grbl",
+});
+
+// Face extra 1 mm off the billet top
+job.face(em6, #{ stepdown: 1.0, overlap: 0.35 });
+
+// Clear the recessed pocket with 2D adaptive engagement-capped clearing
+job.pocket(em6, "pocket.start", #{
+    stepdown: 2.5,
+    engagement: 1.8,
+    plunge: "helix",
+});
+
+// Peck-drill all 4 mounting holes matched automatically by face tag
+job.drill(drill, "mount.side", #{ peck: 3.5 });
+
+// Rough + finish outer rounded perimeter to full part depth
+job.profile(em6, "silhouette", #{
+    side: "outside",
+    stepdown: 3.5,
+    stepover: 2.5,
+    lead_in: 2.0,
+    lead_out: 2.0,
+});
+
+// Cut the 0.8 mm 45-deg top edge chamfer
+job.chamfer(cham, "silhouette", #{ width: 0.8, side: "outside" });
+
+show_cam(job);
+"##,
+    },
+    ExampleScript {
+        id: "cam_adaptive_housing",
+        title: "[CAM] Adaptive Island Housing",
+        description: "Island-aware 2D adaptive clearing around a central boss, helical bore & outer contour",
+        code: r##"// [CAM] Adaptive Island Housing
+// Showcases island-aware 2D engagement-steered adaptive clearing in CAM View!
+
+let w      = 84.0; // [68..110, 2] mm
+let d      = 64.0; // [52..90, 2] mm
+let thick  = 12.0; // [8..18, 1] mm
+let wall   = 8.0;  // [6..14, 1] mm
+let boss_d = 22.0; // [14..30, 1] mm
+let bore_d = 10.0; // [6..14, 1] mm
+let cav_d  = 7.0;  // [3..10, 0.5] mm
+
+// 1. CAD housing with recessed cavity, raised central boss island & holes
+let body   = rounded_rect(w, d, 8.0).extrude(thick, "housing");
+let cavity = rounded_rect(w - 2.0 * wall, d - 2.0 * wall, 5.0)
+    .with_hole(circle(boss_d))
+    .extrude(xy().translate(0, 0, thick - cav_d), cav_d + 1.0, "cavity");
+let bore   = circle(bore_d).extrude(xy().translate(0, 0, -1.0), thick + 2.0, "bore");
+
+let bolts = [];
+let bx = w / 2.0 - 4.5;
+let by = d / 2.0 - 4.5;
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        bolts.push(
+            circle_at(sx * bx, sy * by, 4.2)
+                .extrude(xy().translate(0, 0, -1.0), thick + 2.0, "bolt")
+        );
+    }
+}
+
+let part = diff_all(body - cavity - bore, bolts);
+show_named(part, "adaptive_housing", "#58b38a");
+
+// 2. CAM plan: face -> adaptive clearing around island -> helical bore -> drill -> profile
+let em6   = end_mill(6.0, #{ rpm: 14000, feed: 1100, plunge: 320 });
+let em4   = end_mill(4.0, #{ rpm: 16000, feed: 850, plunge: 250, flute_len: 16.0 });
+let drill = drill_bit(4.2, #{ rpm: 5000, feed: 220 });
+
+let job = cam_job(part, #{
+    name: "Adaptive Island Housing",
+    stock_margin: 4.0,
+    stock_top: 1.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "grbl",
+});
+
+job.face(em6, #{ stepdown: 1.0, overlap: 0.35 });
+
+// Automatically preserves the raised central boss as an island!
+job.pocket(em6, "cavity.start", #{
+    stepdown: 3.5,
+    engagement: 1.8,
+    plunge: "helix",
+});
+
+// Clear the central through-bore with a smaller 4 mm end mill
+job.pocket(em4, circle(bore_d), #{
+    name: "Center Through-Bore",
+    depth: thick + 1.0,
+    stepdown: 3.0,
+    plunge: "helix",
+});
+
+job.drill(drill, "bolt.side", #{ peck: 4.0 });
+
+job.profile(em6, "silhouette", #{
+    side: "outside",
+    stepdown: 4.0,
+    stepover: 3.0,
+    lead_in: 2.0,
+    lead_out: 2.0,
+});
+
+show_cam(job);
+"##,
+    },
+    ExampleScript {
+        id: "cam_motor_mount",
+        title: "[CAM] NEMA-23 Motor Mount",
+        description: "Multi-tool stepped pocket, pilot bore, M5 bolt pattern & chamfered outer contour",
+        code: r##"// [CAM] NEMA-23 Stepper Motor Mount
+// Demonstrates multi-tool CAM, stepped circular pockets, and automatic through-hole handling!
+
+let size    = 64.0;  // [58..80, 2] mm
+let thick   = 10.0;  // [6..16, 1] mm
+let pilot_d = 38.2;  // [30..44, 0.2] mm
+let pilot_z = 3.5;   // [2..6, 0.5] mm
+let shaft_d = 22.0;  // [14..28, 1] mm
+let bolt_sp = 47.14; // NEMA-23 standard bolt spacing
+
+// 1. CAD motor mount plate
+let plate = rounded_rect(size, size, 6.0).extrude(thick, "plate");
+let pilot = circle(pilot_d)
+    .extrude(xy().translate(0, 0, thick - pilot_z), pilot_z + 1.0, "pilot");
+let shaft = circle(shaft_d)
+    .extrude(xy().translate(0, 0, -1.0), thick + 2.0, "shaft");
+
+let bolts = [];
+let half = bolt_sp / 2.0;
+for sx in [-1, 1] {
+    for sy in [-1, 1] {
+        bolts.push(
+            circle_at(sx * half, sy * half, 5.5)
+                .extrude(xy().translate(0, 0, -1.0), thick + 2.0, "m5")
+        );
+    }
+}
+
+let top_edges = [];
+for s in ["bottom", "br", "right", "tr", "top", "tl", "left", "bl"] {
+    top_edges.push(["plate.end", `plate.${s}`]);
+}
+let part = diff_all(plate - pilot - shaft, bolts)
+    .chamfer(top_edges, 0.8, "bevel");
+show_named(part, "nema23_mount", "#e08b49");
+
+// 2. Multi-tool CAM setup (T1: 6 mm end mill, T2: 5.5 mm drill, T3: 90-deg chamfer mill)
+let em6   = end_mill(6.0, #{ rpm: 12000, feed: 950, plunge: 300 });
+let drill = drill_bit(5.5, #{ rpm: 4200, feed: 240 });
+let cham  = chamfer_mill(6.0, 90, #{ rpm: 12000, feed: 600 });
+
+let job = cam_job(part, #{
+    name: "NEMA-23 Mount",
+    stock_margin: 4.0,
+    stock_top: 1.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "linuxcnc",
+});
+
+job.face(em6, #{ stepdown: 1.0, overlap: 0.35 });
+
+// Pilot recess: B-rep bridge detects that the inner shaft bore goes DOWN,
+// so it clears cleanly across it without leaving a fake island!
+job.pocket(em6, "pilot.start", #{
+    name: "NEMA-23 Pilot Recess",
+    stepdown: 2.25,
+    engagement: 1.8,
+    plunge: "helix",
+});
+
+// Central shaft through-bore
+job.pocket(em6, circle(shaft_d), #{
+    name: "Shaft Through-Bore",
+    depth: thick + 1.0,
+    stepdown: 3.0,
+    engagement: 1.8,
+    plunge: "helix",
+});
+
+// Peck-drill 4x M5 mounting holes
+job.drill(drill, "m5.side", #{ peck: 3.5 });
+
+// Contour outer profile
+job.profile(em6, "silhouette", #{
+    side: "outside",
+    stepdown: 3.5,
+    stepover: 3.0,
+    lead_in: 2.0,
+    lead_out: 2.0,
+});
+
+// Chamfer outer top edge
+job.chamfer(cham, "silhouette", #{ width: 0.8, side: "outside" });
+
+show_cam(job);
+"##,
+    },
 ];

@@ -1,3 +1,4 @@
+use js_sys::{Float32Array, Uint32Array};
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url};
 
@@ -6,12 +7,25 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = initWorker)]
     pub fn init_worker(
         on_busy: &Closure<dyn FnMut(bool)>,
-        on_eval_done: &Closure<dyn FnMut(bool, f64, String, String, String, String)>,
+        on_eval_done: &Closure<dyn FnMut(bool, f64, String, String, String, String, String)>,
         on_export_done: &Closure<dyn FnMut(bool, String, String, String, String)>,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCamCallbacks)]
+    pub fn set_cam_callbacks(
+        on_cam_busy: &Closure<dyn FnMut(bool)>,
+        on_cam_done: &Closure<dyn FnMut(bool, f64, String, String, String, String, String)>,
+        on_repost_done: &Closure<dyn FnMut(bool, String, String, String)>,
     );
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestEval)]
     pub fn request_eval(script: &str, quality: f64, auto_fit: bool);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestBuildCam)]
+    pub fn request_build_cam(script: &str, post: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestRepostCam)]
+    pub fn request_repost_cam(post: &str);
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = cancelEval)]
     pub fn cancel_eval();
@@ -71,6 +85,34 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setViewportOptions)]
     pub fn set_viewport_options(edges: bool, xray: bool, wireframe: bool, grid: bool);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setViewportMode)]
+    pub fn set_viewport_mode(mode: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCamOptions)]
+    pub fn set_cam_options(
+        show_stock: bool,
+        show_ghost: bool,
+        show_toolpath: bool,
+        show_cutter: bool,
+        show_grid: bool,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = clearCamScene)]
+    pub fn clear_cam_scene();
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = updateCamStockMesh)]
+    pub fn update_cam_stock_mesh(
+        positions: &Float32Array,
+        normals: &Float32Array,
+        indices: &Uint32Array,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCamCutterState)]
+    pub fn set_cam_cutter_state(x: f32, y: f32, z: f32, tool_json: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = copyText)]
+    pub fn copy_text(text: &str);
 }
 
 pub fn is_bridge_ready() -> bool {

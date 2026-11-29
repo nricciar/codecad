@@ -9,8 +9,20 @@ members = [
 version = "0.1.0"
 edition = "2024"
 
-# Keep exact B-rep kernel math fast even in debug/dev builds & `trunk serve`
+# Keep exact B-rep kernel & CAM math fast even in debug/dev builds & `trunk serve`
 [profile.dev.package.springrep]
+opt-level = 3
+
+[profile.dev.package.i_overlay]
+opt-level = 3
+
+[profile.dev.package.cam-geo]
+opt-level = 3
+
+[profile.dev.package.cam-toolpath]
+opt-level = 3
+
+[profile.dev.package.cam-sim]
 opt-level = 3
 
 [profile.dev.package.rhai]

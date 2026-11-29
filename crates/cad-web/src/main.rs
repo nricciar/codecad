@@ -1,14 +1,15 @@
 mod bridge;
 mod storage;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use cad_core::{
-    ApiDocEntry, Diagnostic, ModelStats, api_docs, check_syntax, disambiguate_names,
-    examples::EXAMPLES, next_unique_name, parse_params, parse_script_name, sanitize_filename_stem,
-    set_script_name, update_param_in_script,
+    ApiDocEntry, CamSimPlayer, CamStats, CamTimelinePayload, Diagnostic, ModelStats, SimFrameState,
+    api_docs, check_syntax, disambiguate_names, examples::EXAMPLES, next_unique_name, parse_params,
+    parse_script_name, sanitize_filename_stem, set_script_name, update_param_in_script,
 };
 use gloo_timers::callback::{Interval, Timeout};
+use js_sys::{Float32Array, Uint32Array};
 use storage::{
     UserDoc, example_slot_id, is_user_slot, load_active_slot, load_user_docs, new_doc_id,
     save_active_slot, save_user_docs,
@@ -18,12 +19,64 @@ use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Cad,
+    Cam,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
     Params,
     Problems,
     Faces,
+    Gcode,
     Console,
 }
+
+fn format_mmss(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    let m = s / 60;
+    let r = s % 60;
+    format!("{m}:{r:02}")
+}
+
+fn push_cam_player_frame(
+    player: &mut CamSimPlayer,
+    tools_json: &HashMap<u32, String>,
+    t: f64,
+    force_mesh: bool,
+) -> (SimFrameState, String) {
+    let frame = player.seek(t);
+    if frame.mesh_dirty || force_mesh {
+        let mesh = player.build_stock_mesh();
+        let pos = Float32Array::from(mesh.positions.as_slice());
+        let nrm = Float32Array::from(mesh.normals.as_slice());
+        let idx = Uint32Array::from(mesh.indices.as_slice());
+        bridge::update_cam_stock_mesh(&pos, &nrm, &idx);
+    }
+    let tool_json = tools_json
+        .get(&frame.tool_num)
+        .map(String::as_str)
+        .unwrap_or("");
+    bridge::set_cam_cutter_state(
+        frame.tool_pos[0],
+        frame.tool_pos[1],
+        frame.tool_pos[2],
+        tool_json,
+    );
+    let op_label = player.op_label(frame.op_id).to_string();
+    (frame, op_label)
+}
+
+const POST_OPTIONS: &[(&str, &str)] = &[
+    ("grbl", "Grbl"),
+    ("fluidnc", "FluidNC"),
+    ("grblhal", "grblHAL"),
+    ("linuxcnc", "LinuxCNC"),
+    ("fanuc", "Fanuc"),
+    ("haas", "Haas"),
+    ("okuma", "Okuma OSP"),
+];
 
 #[derive(Clone, Debug)]
 enum PendingNav {
@@ -168,6 +221,43 @@ fn App() -> Html {
     let clip_t = use_state(|| 0.5f64);
     let clip_flip = use_state(|| false);
 
+    // CAM View & Subtractive Simulation state (zero computation while in CAD View!)
+    let view_mode = use_state(|| ViewMode::Cad);
+    let has_cam = use_state(|| false);
+    let cam_op_count = use_state(|| 0u32);
+    let cam_building = use_state(|| false);
+    let cam_ok = use_state(|| true);
+    let cam_build_ms = use_state(|| 0.0f64);
+    let cam_post = use_state(|| "grbl".to_string());
+    let cam_gcode = use_state(String::new);
+    let cam_stats = use_state(CamStats::default);
+    let cam_diags = use_state(Vec::<Diagnostic>::new);
+    let cam_show_stock = use_state(|| true);
+    let cam_show_ghost = use_state(|| true);
+    let cam_show_toolpath = use_state(|| true);
+    let cam_show_cutter = use_state(|| true);
+    let cam_playing = use_state(|| false);
+    let cam_speed = use_state(|| 20.0f64);
+    let cam_time_s = use_state(|| 0.0f64);
+    let cam_total_s = use_state(|| 0.0f64);
+    let cam_active_op = use_state(String::new);
+    let cam_active_tool = use_state(|| 1u32);
+    let cam_tool_xyz = use_state(|| [0.0f32; 3]);
+    let cam_copied = use_state(|| false);
+
+    let cam_player = use_mut_ref(|| None::<CamSimPlayer>);
+    let cam_tools_json = use_mut_ref(HashMap::<u32, String>::new);
+    let cam_built_code = use_mut_ref(String::new);
+    let latest_view_mode = use_mut_ref(|| ViewMode::Cad);
+    let latest_cam_post = use_mut_ref(|| "grbl".to_string());
+    let latest_cam_time = use_mut_ref(|| 0.0f64);
+    let latest_cam_speed = use_mut_ref(|| 20.0f64);
+
+    *latest_view_mode.borrow_mut() = *view_mode;
+    *latest_cam_post.borrow_mut() = (*cam_post).clone();
+    *latest_cam_time.borrow_mut() = *cam_time_s;
+    *latest_cam_speed.borrow_mut() = *cam_speed;
+
     let left_pct = use_state(|| 46.0f64);
     let dragging = use_state(|| false);
 
@@ -265,6 +355,27 @@ fn App() -> Html {
         let latest_params = latest_params.clone();
         let open_save_dialog = open_save_dialog.clone();
 
+        let has_cam = has_cam.clone();
+        let cam_op_count = cam_op_count.clone();
+        let cam_building = cam_building.clone();
+        let cam_ok = cam_ok.clone();
+        let cam_build_ms = cam_build_ms.clone();
+        let cam_post = cam_post.clone();
+        let cam_gcode = cam_gcode.clone();
+        let cam_stats = cam_stats.clone();
+        let cam_diags = cam_diags.clone();
+        let cam_playing = cam_playing.clone();
+        let cam_time_s = cam_time_s.clone();
+        let cam_total_s = cam_total_s.clone();
+        let cam_active_op = cam_active_op.clone();
+        let cam_active_tool = cam_active_tool.clone();
+        let cam_tool_xyz = cam_tool_xyz.clone();
+        let cam_player = cam_player.clone();
+        let cam_tools_json = cam_tools_json.clone();
+        let cam_built_code = cam_built_code.clone();
+        let latest_view_mode = latest_view_mode.clone();
+        let latest_cam_post = latest_cam_post.clone();
+
         use_effect_with(*bridge_ready, move |ready| {
             if *ready && let (Some(ed_el), Some(vp_el)) = (editor_ref.cast(), viewport_ref.cast()) {
                 let initial = latest_code.borrow().clone();
@@ -282,41 +393,177 @@ fn App() -> Html {
                 let fnm = face_names.clone();
                 let st = stats.clone();
                 let at = active_tab.clone();
-                let on_eval_done =
-                    Closure::<dyn FnMut(bool, f64, String, String, String, String)>::new(
-                        move |ok: bool,
-                              ms: f64,
-                              diags_json: String,
-                              logs_json: String,
-                              faces_json: String,
-                              stats_json: String| {
-                            eo.set(ok);
-                            em.set(ms);
-
-                            let parsed_diags: Vec<Diagnostic> =
-                                serde_json::from_str(&diags_json).unwrap_or_default();
-                            let parsed_logs: Vec<String> =
-                                serde_json::from_str(&logs_json).unwrap_or_default();
-
-                            if ok {
-                                if let Ok(parsed_faces) =
-                                    serde_json::from_str::<Vec<String>>(&faces_json)
-                                {
-                                    fnm.set(parsed_faces);
-                                }
-                                if let Ok(parsed_stats) =
-                                    serde_json::from_str::<ModelStats>(&stats_json)
-                                {
-                                    st.set(parsed_stats);
-                                }
-                            } else {
-                                at.set(BottomTab::Problems);
+                let hc = has_cam.clone();
+                let coc = cam_op_count.clone();
+                let cp_eval = cam_post.clone();
+                let on_eval_done = Closure::<
+                    dyn FnMut(bool, f64, String, String, String, String, String),
+                >::new(
+                    move |ok: bool,
+                          ms: f64,
+                          diags_json: String,
+                          logs_json: String,
+                          faces_json: String,
+                          stats_json: String,
+                          cam_meta_json: String| {
+                        eo.set(ok);
+                        em.set(ms);
+                        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&cam_meta_json)
+                        {
+                            let script_has_cam = meta
+                                .get("has_cam")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let script_cam_ops =
+                                meta.get("cam_op_count")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0) as u32;
+                            let default_post = meta
+                                .get("cam_default_post")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("grbl");
+                            hc.set(script_has_cam);
+                            coc.set(script_cam_ops);
+                            if script_has_cam && !default_post.is_empty() {
+                                cp_eval.set(default_post.to_string());
                             }
+                        }
 
-                            dg.set(parsed_diags);
-                            lg.set(parsed_logs);
-                        },
-                    );
+                        let parsed_diags: Vec<Diagnostic> =
+                            serde_json::from_str(&diags_json).unwrap_or_default();
+                        let parsed_logs: Vec<String> =
+                            serde_json::from_str(&logs_json).unwrap_or_default();
+
+                        if ok {
+                            if let Ok(parsed_faces) =
+                                serde_json::from_str::<Vec<String>>(&faces_json)
+                            {
+                                fnm.set(parsed_faces);
+                            }
+                            if let Ok(parsed_stats) =
+                                serde_json::from_str::<ModelStats>(&stats_json)
+                            {
+                                st.set(parsed_stats);
+                            }
+                        } else {
+                            at.set(BottomTab::Problems);
+                        }
+
+                        dg.set(parsed_diags);
+                        lg.set(parsed_logs);
+                    },
+                );
+
+                let cb_busy = cam_building.clone();
+                let on_cam_busy = Closure::<dyn FnMut(bool)>::new(move |busy: bool| {
+                    cb_busy.set(busy);
+                });
+
+                let co = cam_ok.clone();
+                let cms = cam_build_ms.clone();
+                let cpost = cam_post.clone();
+                let cgc = cam_gcode.clone();
+                let cdiags = cam_diags.clone();
+                let cstats = cam_stats.clone();
+                let cplay = cam_playing.clone();
+                let ctime = cam_time_s.clone();
+                let ctot = cam_total_s.clone();
+                let cop = cam_active_op.clone();
+                let ctool = cam_active_tool.clone();
+                let cxyz = cam_tool_xyz.clone();
+                let cplayer = cam_player.clone();
+                let ctjson = cam_tools_json.clone();
+                let cbuilt = cam_built_code.clone();
+                let lc_cam = latest_code.clone();
+                let at_cam = active_tab.clone();
+                let on_cam_done = Closure::<
+                    dyn FnMut(bool, f64, String, String, String, String, String),
+                >::new(
+                    move |ok: bool,
+                          ms: f64,
+                          post_kind: String,
+                          gcode: String,
+                          diags_json: String,
+                          stats_json: String,
+                          timeline_json: String| {
+                        co.set(ok);
+                        cms.set(ms);
+                        cpost.set(post_kind);
+                        cgc.set(gcode);
+                        cplay.set(false);
+                        *cbuilt.borrow_mut() = lc_cam.borrow().clone();
+
+                        let parsed_diags: Vec<Diagnostic> =
+                            serde_json::from_str(&diags_json).unwrap_or_default();
+                        let has_err = parsed_diags.iter().any(|d| d.severity == "error");
+                        cdiags.set(parsed_diags);
+
+                        let parsed_stats: CamStats =
+                            serde_json::from_str(&stats_json).unwrap_or_default();
+                        cstats.set(parsed_stats);
+
+                        if let Ok(tl) = serde_json::from_str::<CamTimelinePayload>(&timeline_json) {
+                            let mut tmap = HashMap::new();
+                            for t in &tl.tools {
+                                if let Ok(s) = serde_json::to_string(t) {
+                                    tmap.insert(t.number, s);
+                                }
+                            }
+                            let mut player = CamSimPlayer::new(tl);
+                            let total = player.total_time_s();
+                            // Position cutter at end of job (worker already transferred final stock mesh!)
+                            let frame = player.seek(total);
+                            let op_lbl = player.op_label(frame.op_id).to_string();
+                            let tool_js =
+                                tmap.get(&frame.tool_num).map(String::as_str).unwrap_or("");
+                            bridge::set_cam_cutter_state(
+                                frame.tool_pos[0],
+                                frame.tool_pos[1],
+                                frame.tool_pos[2],
+                                tool_js,
+                            );
+                            ctot.set(total);
+                            ctime.set(total);
+                            cop.set(op_lbl);
+                            ctool.set(frame.tool_num);
+                            cxyz.set(frame.tool_pos);
+                            *ctjson.borrow_mut() = tmap;
+                            *cplayer.borrow_mut() = Some(player);
+                        } else {
+                            *cplayer.borrow_mut() = None;
+                            ctot.set(0.0);
+                            ctime.set(0.0);
+                        }
+
+                        if has_err {
+                            at_cam.set(BottomTab::Problems);
+                        }
+                    },
+                );
+
+                let cpost_r = cam_post.clone();
+                let cgc_r = cam_gcode.clone();
+                let cstats_r = cam_stats.clone();
+                let cdiags_r = cam_diags.clone();
+                let on_repost_done = Closure::<dyn FnMut(bool, String, String, String)>::new(
+                    move |ok: bool, post_kind: String, gcode: String, err: String| {
+                        if ok {
+                            let lines = gcode.lines().count();
+                            cpost_r.set(post_kind);
+                            cgc_r.set(gcode);
+                            let mut s = (*cstats_r).clone();
+                            s.gcode_lines = lines;
+                            cstats_r.set(s);
+                        } else if !err.is_empty() {
+                            cdiags_r.set(vec![Diagnostic {
+                                line: 1,
+                                col: 1,
+                                severity: "error".into(),
+                                message: err,
+                            }]);
+                        }
+                    },
+                );
 
                 let dg_exp = diagnostics.clone();
                 let at_exp = active_tab.clone();
@@ -342,6 +589,7 @@ fn App() -> Html {
                     );
 
                 bridge::init_worker(&on_busy, &on_eval_done, &on_export_done);
+                bridge::set_cam_callbacks(&on_cam_busy, &on_cam_done, &on_repost_done);
 
                 // 2. Editor on_change:
                 //    - Forks built-in Example into a new "Untitled" user slot on first edit
@@ -436,6 +684,8 @@ fn App() -> Html {
                 let lc2 = latest_code.clone();
                 let lq2 = latest_quality.clone();
                 let et2 = eval_timer.clone();
+                let lvm2 = latest_view_mode.clone();
+                let lcp2 = latest_cam_post.clone();
                 let on_run_shortcut = Closure::<dyn FnMut()>::new(move || {
                     *et2.borrow_mut() = None;
                     let src = lc2.borrow().clone();
@@ -444,6 +694,9 @@ fn App() -> Html {
                         bridge::clear_scene();
                     } else {
                         bridge::request_eval(&src, q, false);
+                        if *lvm2.borrow() == ViewMode::Cam {
+                            bridge::request_build_cam(&src, &lcp2.borrow());
+                        }
                     }
                 });
 
@@ -477,6 +730,9 @@ fn App() -> Html {
                 holder.clear();
                 holder.push(Box::new(on_busy));
                 holder.push(Box::new(on_eval_done));
+                holder.push(Box::new(on_cam_busy));
+                holder.push(Box::new(on_cam_done));
+                holder.push(Box::new(on_repost_done));
                 holder.push(Box::new(on_export_done));
                 holder.push(Box::new(on_change));
                 holder.push(Box::new(on_run_shortcut));
@@ -495,14 +751,14 @@ fn App() -> Html {
         });
     }
 
-    // Show viewport loading indicator only if a build takes >150ms
+    // Show viewport loading indicator only if a CAD or CAM build takes >150ms
     {
         let show_vp_loader = show_vp_loader.clone();
         let build_elapsed_ds = build_elapsed_ds.clone();
-        use_effect_with(*is_building, move |building| {
+        use_effect_with((*is_building, *cam_building), move |&(cad_b, cam_b)| {
             let mut delay_timer = None;
             let mut tick_interval = None;
-            if *building {
+            if cad_b || cam_b {
                 build_elapsed_ds.set(0);
                 let svl = show_vp_loader.clone();
                 delay_timer = Some(Timeout::new(150, move || {
@@ -521,6 +777,107 @@ fn App() -> Html {
             move || {
                 drop(delay_timer);
                 drop(tick_interval);
+            }
+        });
+    }
+
+    // Sync CAD vs CAM viewport mode and trigger on-demand CAM build when entering CAM View
+    {
+        let latest_code = latest_code.clone();
+        let cam_built_code = cam_built_code.clone();
+        let cam_playing = cam_playing.clone();
+        use_effect_with((*bridge_ready, *view_mode), move |&(ready, mode)| {
+            if ready {
+                match mode {
+                    ViewMode::Cad => {
+                        cam_playing.set(false);
+                        bridge::set_viewport_mode("cad");
+                    }
+                    ViewMode::Cam => {
+                        bridge::set_viewport_mode("cam");
+                        let src = latest_code.borrow().clone();
+                        if !src.trim().is_empty() && *cam_built_code.borrow() != src {
+                            // Use empty post override on fresh build so the script's own `post:` option wins
+                            bridge::request_build_cam(&src, "");
+                        }
+                    }
+                }
+            }
+            || ()
+        });
+    }
+
+    // Sync CAM viewport visibility toggles
+    {
+        use_effect_with(
+            (
+                *bridge_ready,
+                *cam_show_stock,
+                *cam_show_ghost,
+                *cam_show_toolpath,
+                *cam_show_cutter,
+                *show_grid,
+            ),
+            |&(ready, stock, ghost, toolpath, cutter, grid)| {
+                if ready {
+                    bridge::set_cam_options(stock, ghost, toolpath, cutter, grid);
+                }
+                || ()
+            },
+        );
+    }
+
+    // Live 30fps subtractive simulation playback driver (runs CamSimPlayer in WASM)
+    {
+        let cam_player = cam_player.clone();
+        let cam_tools_json = cam_tools_json.clone();
+        let latest_cam_time = latest_cam_time.clone();
+        let latest_cam_speed = latest_cam_speed.clone();
+        let cam_time_s = cam_time_s.clone();
+        let cam_playing = cam_playing.clone();
+        let cam_active_op = cam_active_op.clone();
+        let cam_active_tool = cam_active_tool.clone();
+        let cam_tool_xyz = cam_tool_xyz.clone();
+
+        use_effect_with((*cam_playing, *view_mode), move |&(playing, mode)| {
+            let mut interval = None;
+            if playing && mode == ViewMode::Cam {
+                let cp = cam_player.clone();
+                let ctj = cam_tools_json.clone();
+                let lct = latest_cam_time.clone();
+                let lcs = latest_cam_speed.clone();
+                let cts = cam_time_s.clone();
+                let cpl = cam_playing.clone();
+                let cop = cam_active_op.clone();
+                let ctl = cam_active_tool.clone();
+                let cxyz = cam_tool_xyz.clone();
+
+                interval = Some(Interval::new(33, move || {
+                    let mut guard = cp.borrow_mut();
+                    let Some(player) = guard.as_mut() else {
+                        cpl.set(false);
+                        return;
+                    };
+                    let total = player.total_time_s();
+                    if total <= 0.0 {
+                        cpl.set(false);
+                        return;
+                    }
+                    let next_t = (*lct.borrow() + 0.033 * *lcs.borrow()).min(total);
+                    *lct.borrow_mut() = next_t;
+                    let (frame, op_lbl) =
+                        push_cam_player_frame(player, &ctj.borrow(), next_t, false);
+                    cts.set(frame.time_s);
+                    cop.set(op_lbl);
+                    ctl.set(frame.tool_num);
+                    cxyz.set(frame.tool_pos);
+                    if next_t >= total - 1e-4 {
+                        cpl.set(false);
+                    }
+                }));
+            }
+            move || {
+                drop(interval);
             }
         });
     }
@@ -583,6 +940,16 @@ fn App() -> Html {
         let eval_timer = eval_timer.clone();
         let param_timer = param_timer.clone();
         let autosave_timer = autosave_timer.clone();
+        let view_mode = view_mode.clone();
+        let latest_view_mode = latest_view_mode.clone();
+        let cam_playing = cam_playing.clone();
+        let cam_player = cam_player.clone();
+        let cam_built_code = cam_built_code.clone();
+        let cam_diags = cam_diags.clone();
+        let cam_gcode = cam_gcode.clone();
+        let cam_stats = cam_stats.clone();
+        let cam_time_s = cam_time_s.clone();
+        let cam_total_s = cam_total_s.clone();
 
         Callback::from(move |(slot_id, src): (String, String)| {
             // Flush any pending autosave before switching
@@ -596,6 +963,17 @@ fn App() -> Html {
             *latest_slot.borrow_mut() = slot_id.clone();
             *latest_code.borrow_mut() = src.clone();
             active_slot.set(slot_id);
+
+            // Reset stale CAM simulation state when loading a different script
+            cam_playing.set(false);
+            *cam_player.borrow_mut() = None;
+            *cam_built_code.borrow_mut() = String::new();
+            cam_diags.set(Vec::new());
+            cam_gcode.set(String::new());
+            cam_stats.set(CamStats::default());
+            cam_time_s.set(0.0);
+            cam_total_s.set(0.0);
+            bridge::clear_cam_scene();
 
             let parsed = parse_params(&src);
             *latest_params.borrow_mut() = parsed.clone();
@@ -614,9 +992,17 @@ fn App() -> Html {
                 face_names.set(Vec::new());
                 stats.set(ModelStats::default());
                 hovered_face.set(String::new());
+                view_mode.set(ViewMode::Cad);
             } else {
                 let q = *latest_quality.borrow();
                 bridge::request_eval(&src, q, true);
+                if *latest_view_mode.borrow() == ViewMode::Cam {
+                    if src.contains("show_cam") || src.contains("cam_job") {
+                        bridge::request_build_cam(&src, "");
+                    } else {
+                        view_mode.set(ViewMode::Cad);
+                    }
+                }
             }
         })
     };
@@ -1054,6 +1440,8 @@ fn App() -> Html {
         let latest_code = latest_code.clone();
         let quality = quality.clone();
         let eval_timer = eval_timer.clone();
+        let view_mode = view_mode.clone();
+        let cam_post = cam_post.clone();
         Callback::from(move |_| {
             *eval_timer.borrow_mut() = None;
             let src = latest_code.borrow().clone();
@@ -1061,6 +1449,126 @@ fn App() -> Html {
                 bridge::clear_scene();
             } else {
                 bridge::request_eval(&src, *quality, false);
+                if *view_mode == ViewMode::Cam {
+                    bridge::request_build_cam(&src, &cam_post);
+                }
+            }
+        })
+    };
+
+    let on_post_change = {
+        let cam_post = cam_post.clone();
+        Callback::from(move |e: Event| {
+            if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
+                let val = sel.value();
+                cam_post.set(val.clone());
+                bridge::request_repost_cam(&val);
+            }
+        })
+    };
+
+    let on_export_gcode = {
+        let cam_gcode = cam_gcode.clone();
+        let cam_post = cam_post.clone();
+        let latest_slot = latest_slot.clone();
+        let latest_code = latest_code.clone();
+        Callback::from(move |_| {
+            if cam_gcode.is_empty() {
+                return;
+            }
+            let src = latest_code.borrow().clone();
+            let stem = export_stem_for_slot(&latest_slot.borrow(), &src);
+            let ext = if *cam_post == "okuma" { "min" } else { "nc" };
+            bridge::download_text_file(
+                &format!("{stem}_{}.{ext}", *cam_post),
+                &cam_gcode,
+                "text/plain",
+            );
+        })
+    };
+
+    let on_copy_gcode = {
+        let cam_gcode = cam_gcode.clone();
+        let cam_copied = cam_copied.clone();
+        Callback::from(move |_| {
+            if !cam_gcode.is_empty() {
+                bridge::copy_text(&cam_gcode);
+                cam_copied.set(true);
+                let cc = cam_copied.clone();
+                Timeout::new(1400, move || cc.set(false)).forget();
+            }
+        })
+    };
+
+    let seek_cam_to = {
+        let cam_player = cam_player.clone();
+        let cam_tools_json = cam_tools_json.clone();
+        let latest_cam_time = latest_cam_time.clone();
+        let cam_time_s = cam_time_s.clone();
+        let cam_active_op = cam_active_op.clone();
+        let cam_active_tool = cam_active_tool.clone();
+        let cam_tool_xyz = cam_tool_xyz.clone();
+        Callback::from(move |(target_t, force_mesh): (f64, bool)| {
+            let mut guard = cam_player.borrow_mut();
+            if let Some(player) = guard.as_mut() {
+                let (frame, op_lbl) =
+                    push_cam_player_frame(player, &cam_tools_json.borrow(), target_t, force_mesh);
+                *latest_cam_time.borrow_mut() = frame.time_s;
+                cam_time_s.set(frame.time_s);
+                cam_active_op.set(op_lbl);
+                cam_active_tool.set(frame.tool_num);
+                cam_tool_xyz.set(frame.tool_pos);
+            }
+        })
+    };
+
+    let on_cam_play_toggle = {
+        let cam_playing = cam_playing.clone();
+        let cam_time_s = cam_time_s.clone();
+        let cam_total_s = cam_total_s.clone();
+        let seek_cam_to = seek_cam_to.clone();
+        Callback::from(move |_| {
+            if *cam_playing {
+                cam_playing.set(false);
+            } else {
+                if *cam_total_s > 0.0 && *cam_time_s >= *cam_total_s - 1e-3 {
+                    seek_cam_to.emit((0.0, true));
+                }
+                cam_playing.set(true);
+            }
+        })
+    };
+
+    let on_cam_reset = {
+        let cam_playing = cam_playing.clone();
+        let seek_cam_to = seek_cam_to.clone();
+        Callback::from(move |_| {
+            cam_playing.set(false);
+            seek_cam_to.emit((0.0, true));
+        })
+    };
+
+    let on_cam_final = {
+        let cam_playing = cam_playing.clone();
+        let cam_total_s = cam_total_s.clone();
+        let seek_cam_to = seek_cam_to.clone();
+        Callback::from(move |_| {
+            cam_playing.set(false);
+            seek_cam_to.emit((*cam_total_s, true));
+        })
+    };
+
+    let on_cam_scrub = {
+        let cam_playing = cam_playing.clone();
+        let cam_total_s = cam_total_s.clone();
+        let seek_cam_to = seek_cam_to.clone();
+        Callback::from(move |e: InputEvent| {
+            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                && let Ok(v) = inp.value().parse::<f64>()
+            {
+                cam_playing.set(false);
+                let target_t = (v / 1000.0).clamp(0.0, 1.0) * *cam_total_s;
+                seek_cam_to.emit((target_t, false));
             }
         })
     };
@@ -1140,6 +1648,18 @@ fn App() -> Html {
     let sy = stats.bbox_max[1] - stats.bbox_min[1];
     let sz = stats.bbox_max[2] - stats.bbox_min[2];
     let on_user_doc = is_user_slot(&active_slot);
+    let in_cam = *view_mode == ViewMode::Cam;
+    let combined_diags: Vec<Diagnostic> = {
+        let mut v = (*diagnostics).clone();
+        if in_cam || !cam_diags.is_empty() {
+            v.extend(cam_diags.iter().cloned());
+        }
+        v
+    };
+    let error_count = combined_diags
+        .iter()
+        .filter(|d| d.severity == "error")
+        .count();
 
     let raw_doc_names: Vec<String> = user_docs.iter().map(UserDoc::display_name).collect();
     let user_doc_labels = disambiguate_names(&raw_doc_names);
@@ -1246,12 +1766,48 @@ fn App() -> Html {
                 </div>
 
                 <div class="topbar-right">
-                    { if *is_building {
+                    <div class="mode-switch" title="Switch between CAD B-rep modeling and CAM subtractive simulation">
+                        <button
+                            class={classes!("mode-btn", (!in_cam).then_some("active"))}
+                            onclick={{
+                                let vm = view_mode.clone();
+                                Callback::from(move |_| vm.set(ViewMode::Cad))
+                            }}
+                        >
+                            {"CAD"}
+                        </button>
+                        <button
+                            class={classes!("mode-btn", in_cam.then_some("active"), (*has_cam).then_some("has-cam"))}
+                            onclick={{
+                                let vm = view_mode.clone();
+                                Callback::from(move |_| vm.set(ViewMode::Cam))
+                            }}
+                        >
+                            <span>{"CAM"}</span>
+                            { if *has_cam && *cam_op_count > 0 {
+                                html! { <span class="mode-pill">{format!("{}", *cam_op_count)}</span> }
+                            } else {
+                                html! {}
+                            }}
+                        </button>
+                    </div>
+
+                    { if *is_building || *cam_building {
                         html! {
                             <span class="status-pill busy">
                                 <span class="spinner-dot" />
-                                <span>{"Building…"}</span>
+                                <span>{ if *cam_building { "Planning CAM…" } else { "Building…" } }</span>
                                 <button class="cancel-btn" onclick={on_cancel_click.clone()} title="Cancel current build">{"✕"}</button>
+                            </span>
+                        }
+                    } else if in_cam {
+                        html! {
+                            <span class={classes!("status-pill", if *cam_ok { "ok" } else { "err" })}>
+                                { if *cam_ok {
+                                    format!("✓ CAM {:.0} ms", *cam_build_ms)
+                                } else {
+                                    format!("✕ {} error", error_count.max(1))
+                                }}
                             </span>
                         }
                     } else {
@@ -1266,12 +1822,43 @@ fn App() -> Html {
                         }
                     }}
 
-                    <button class="btn" onclick={on_export_step} title="Export exact B-rep STEP AP214">
-                        {"⬇ STEP"}
-                    </button>
-                    <button class="btn" onclick={on_export_stl} title="Export triangle mesh STL">
-                        {"⬇ STL"}
-                    </button>
+                    { if in_cam {
+                        html! {
+                            <>
+                                <select
+                                    class="select"
+                                    value={(*cam_post).clone()}
+                                    onchange={on_post_change.clone()}
+                                    title="CNC controller post-processor dialect"
+                                >
+                                    { for POST_OPTIONS.iter().map(|(id, label)| {
+                                        html! {
+                                            <option value={*id} selected={*cam_post == *id}>{*label}</option>
+                                        }
+                                    }) }
+                                </select>
+                                <button
+                                    class="btn btn-primary"
+                                    onclick={on_export_gcode.clone()}
+                                    disabled={cam_gcode.is_empty()}
+                                    title="Download generated CNC G-code"
+                                >
+                                    {"⬇ G-code"}
+                                </button>
+                            </>
+                        }
+                    } else {
+                        html! {
+                            <>
+                                <button class="btn" onclick={on_export_step} title="Export exact B-rep STEP AP214">
+                                    {"⬇ STEP"}
+                                </button>
+                                <button class="btn" onclick={on_export_stl} title="Export triangle mesh STL">
+                                    {"⬇ STL"}
+                                </button>
+                            </>
+                        }
+                    }}
                     <button
                         class={classes!("btn", (*show_docs).then_some("btn-active"))}
                         onclick={{
@@ -1306,8 +1893,8 @@ fn App() -> Html {
                                 onclick={{ let t = active_tab.clone(); Callback::from(move |_| t.set(BottomTab::Problems)) }}
                             >
                                 {"Problems"}
-                                <span class={classes!("tab-count", (!diagnostics.is_empty()).then_some("err"))}>
-                                    {diagnostics.len()}
+                                <span class={classes!("tab-count", (!combined_diags.is_empty()).then_some("err"))}>
+                                    {combined_diags.len()}
                                 </span>
                             </button>
                             <button
@@ -1317,6 +1904,19 @@ fn App() -> Html {
                                 {"Face Names"}
                                 <span class="tab-count">{face_names.len()}</span>
                             </button>
+                            { if *has_cam || in_cam || !cam_gcode.is_empty() {
+                                html! {
+                                    <button
+                                        class={classes!("tab-btn", (*active_tab == BottomTab::Gcode).then_some("active"))}
+                                        onclick={{ let t = active_tab.clone(); Callback::from(move |_| t.set(BottomTab::Gcode)) }}
+                                    >
+                                        {"G-code"}
+                                        <span class="tab-count">{cam_stats.gcode_lines}</span>
+                                    </button>
+                                }
+                            } else {
+                                html! {}
+                            }}
                             <button
                                 class={classes!("tab-btn", (*active_tab == BottomTab::Console).then_some("active"))}
                                 onclick={{ let t = active_tab.clone(); Callback::from(move |_| t.set(BottomTab::Console)) }}
@@ -1400,16 +2000,17 @@ fn App() -> Html {
                                     }
                                 }
                                 BottomTab::Problems => {
-                                    if diagnostics.is_empty() {
-                                        html! { <div class="empty-hint">{"No errors — exact B-rep solid is valid."}</div> }
+                                    if combined_diags.is_empty() {
+                                        html! { <div class="empty-hint">{"No errors — exact B-rep solid & CAM checks are clean."}</div> }
                                     } else {
                                         html! {
                                             <>
-                                                { for diagnostics.iter().map(|d| {
+                                                { for combined_diags.iter().map(|d| {
                                                     let line = d.line;
+                                                    let is_warn = d.severity != "error";
                                                     html! {
                                                         <div
-                                                            class="diag-item"
+                                                            class={classes!("diag-item", is_warn.then_some("diag-warn"))}
                                                             onclick={Callback::from(move |_| bridge::jump_to_line(line))}
                                                         >
                                                             <span class="diag-loc">{format!("L{}:{}", d.line, d.col)}</span>
@@ -1457,6 +2058,55 @@ fn App() -> Html {
                                         }
                                     }
                                 }
+                                BottomTab::Gcode => {
+                                    if cam_gcode.is_empty() {
+                                        html! {
+                                            <div class="empty-hint">
+                                                {"Switch to "}
+                                                <strong>{"CAM"}</strong>
+                                                {" mode in the top bar to generate toolpaths and G-code."}
+                                            </div>
+                                        }
+                                    } else {
+                                        const MAX_PREVIEW_LINES: usize = 1200;
+                                        let total_lines = cam_gcode.lines().count();
+                                        let preview = if total_lines > MAX_PREVIEW_LINES {
+                                            let head: Vec<&str> =
+                                                cam_gcode.lines().take(MAX_PREVIEW_LINES).collect();
+                                            format!(
+                                                "{}\n; ... {} more lines (click Download .nc for complete program)",
+                                                head.join("\n"),
+                                                total_lines - MAX_PREVIEW_LINES
+                                            )
+                                        } else {
+                                            (*cam_gcode).clone()
+                                        };
+                                        html! {
+                                            <div class="gcode-pane">
+                                                <div class="gcode-bar">
+                                                    <span class="gcode-meta">
+                                                        {format!(
+                                                            "{} · {} lines · est. {} · {:.0} mm³ removed",
+                                                            cam_post.to_uppercase(),
+                                                            total_lines,
+                                                            format_mmss(cam_stats.total_time_s),
+                                                            cam_stats.removed_volume
+                                                        )}
+                                                    </span>
+                                                    <div class="gcode-actions">
+                                                        <button class="vp-btn" onclick={on_copy_gcode.clone()}>
+                                                            { if *cam_copied { "✓ Copied" } else { "Copy" } }
+                                                        </button>
+                                                        <button class="vp-btn active" onclick={on_export_gcode.clone()}>
+                                                            {"⬇ Download"}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                                <pre class="gcode-pre">{preview}</pre>
+                                            </div>
+                                        }
+                                    }
+                                }
                                 BottomTab::Console => {
                                     if logs.is_empty() {
                                         html! { <div class="empty-hint">{"Use print(...) in your script to log values here."}</div> }
@@ -1483,6 +2133,11 @@ fn App() -> Html {
 
                     { if *show_vp_loader {
                         let secs = (*build_elapsed_ds as f64) / 10.0;
+                        let label = if *cam_building {
+                            "Generating toolpaths & simulating stock…"
+                        } else {
+                            "Building geometry…"
+                        };
                         html! {
                             <>
                                 <div class="vp-progress-track">
@@ -1490,7 +2145,7 @@ fn App() -> Html {
                                 </div>
                                 <div class="vp-loading-pill">
                                     <span class="vp-spinner" />
-                                    <span>{"Building geometry…"}</span>
+                                    <span>{label}</span>
                                     <span class="vp-elapsed">{format!("{secs:.1}s")}</span>
                                     <button class="vp-cancel" onclick={on_cancel_click.clone()}>{"Cancel"}</button>
                                 </div>
@@ -1506,30 +2161,65 @@ fn App() -> Html {
                         <button class="vp-btn" onclick={Callback::from(|_| bridge::set_camera_view("front"))}>{"Front"}</button>
                         <button class="vp-btn" onclick={Callback::from(|_| bridge::set_camera_view("right"))}>{"Right"}</button>
                         <button class="vp-btn" onclick={Callback::from(|_| bridge::set_camera_view("fit"))}>{"Fit"}</button>
-                        <button
-                            class={classes!("vp-btn", (*show_edges).then_some("active"))}
-                            onclick={{ let s = show_edges.clone(); Callback::from(move |_| s.set(!*s)) }}
-                        >{"Edges"}</button>
-                        <button
-                            class={classes!("vp-btn", (*xray_mode).then_some("active"))}
-                            onclick={{ let s = xray_mode.clone(); Callback::from(move |_| s.set(!*s)) }}
-                        >{"X-Ray"}</button>
-                        <button
-                            class={classes!("vp-btn", (*wireframe_mode).then_some("active"))}
-                            onclick={{ let s = wireframe_mode.clone(); Callback::from(move |_| s.set(!*s)) }}
-                        >{"Wire"}</button>
-                        <button
-                            class={classes!("vp-btn", (*show_grid).then_some("active"))}
-                            onclick={{ let s = show_grid.clone(); Callback::from(move |_| s.set(!*s)) }}
-                        >{"Grid"}</button>
-                        <button
-                            class={classes!("vp-btn", (*clip_enabled).then_some("active"))}
-                            onclick={{ let c = clip_enabled.clone(); Callback::from(move |_| c.set(!*c)) }}
-                            title="Slice model with an interactive X/Y/Z cross-section plane"
-                        >{"Section"}</button>
+                        { if in_cam {
+                            html! {
+                                <>
+                                    <button
+                                        class={classes!("vp-btn", (*cam_show_stock).then_some("active"))}
+                                        onclick={{ let s = cam_show_stock.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                        title="Toggle machined billet stock mesh"
+                                    >{"Stock"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*cam_show_ghost).then_some("active"))}
+                                        onclick={{ let s = cam_show_ghost.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                        title="Toggle translucent CAD target part overlay"
+                                    >{"Ghost"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*cam_show_toolpath).then_some("active"))}
+                                        onclick={{ let s = cam_show_toolpath.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                        title="Toggle color-coded CL-data toolpath backplot"
+                                    >{"Paths"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*cam_show_cutter).then_some("active"))}
+                                        onclick={{ let s = cam_show_cutter.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                        title="Toggle 3D cutting tool model"
+                                    >{"Tool"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*show_grid).then_some("active"))}
+                                        onclick={{ let s = show_grid.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                    >{"Grid"}</button>
+                                </>
+                            }
+                        } else {
+                            html! {
+                                <>
+                                    <button
+                                        class={classes!("vp-btn", (*show_edges).then_some("active"))}
+                                        onclick={{ let s = show_edges.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                    >{"Edges"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*xray_mode).then_some("active"))}
+                                        onclick={{ let s = xray_mode.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                    >{"X-Ray"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*wireframe_mode).then_some("active"))}
+                                        onclick={{ let s = wireframe_mode.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                    >{"Wire"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*show_grid).then_some("active"))}
+                                        onclick={{ let s = show_grid.clone(); Callback::from(move |_| s.set(!*s)) }}
+                                    >{"Grid"}</button>
+                                    <button
+                                        class={classes!("vp-btn", (*clip_enabled).then_some("active"))}
+                                        onclick={{ let c = clip_enabled.clone(); Callback::from(move |_| c.set(!*c)) }}
+                                        title="Slice model with an interactive X/Y/Z cross-section plane"
+                                    >{"Section"}</button>
+                                </>
+                            }
+                        }}
                     </div>
 
-                    { if *clip_enabled {
+                    { if !in_cam && *clip_enabled {
                         let axis_idx = match clip_axis.as_str() {
                             "x" => 0,
                             "y" => 1,
@@ -1587,7 +2277,110 @@ fn App() -> Html {
                         html! {}
                     }}
 
-                    { if !hovered_face.is_empty() {
+                    { if in_cam && !*cam_building && !*has_cam && cam_stats.segment_count == 0 {
+                        let load_cam_ex = {
+                            let ls = load_slot.clone();
+                            Callback::from(move |_| {
+                                if let Some(ex) = EXAMPLES.iter().find(|e| e.id == "cam_adaptive_housing") {
+                                    ls.emit((example_slot_id(ex.id), ex.code.to_string()));
+                                }
+                            })
+                        };
+                        html! {
+                            <div class="cam-empty-card">
+                                <div class="cam-empty-title">{"No CAM job in this script yet"}</div>
+                                <p class="cam-empty-desc">
+                                    {"Add "}
+                                    <code>{"let job = cam_job(part, #{ stock_margin: 4.0 });"}</code>
+                                    {", attach operations like "}
+                                    <code>{"job.pocket(...)"}</code>
+                                    {" / "}
+                                    <code>{"job.profile(...)"}</code>
+                                    {", and call "}
+                                    <code>{"show_cam(job);"}</code>
+                                    {"."}
+                                </p>
+                                <button class="btn btn-primary" onclick={load_cam_ex}>
+                                    {"Load [CAM] Adaptive Island Housing Example"}
+                                </button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }}
+
+                    { if in_cam && *cam_total_s > 0.0 {
+                        let frac = (*cam_time_s / *cam_total_s).clamp(0.0, 1.0);
+                        let slider_val = (frac * 1000.0).round() as i32;
+                        let xyz = *cam_tool_xyz;
+                        let clean_sim = cam_stats.collision_count == 0 && cam_stats.gouge_count == 0;
+                        html! {
+                            <div class="cam-player-bar">
+                                <div class="cam-player-top">
+                                    <div class="cam-player-controls">
+                                        <button class="vp-btn" onclick={on_cam_reset.clone()} title="Reset to uncut billet">{"⏮"}</button>
+                                        <button
+                                            class={classes!("vp-btn", "cam-play-btn", (*cam_playing).then_some("active"))}
+                                            onclick={on_cam_play_toggle.clone()}
+                                            title="Play / Pause subtractive stock simulation"
+                                        >
+                                            { if *cam_playing { "⏸ Pause" } else { "▶ Simulate" } }
+                                        </button>
+                                        <button class="vp-btn" onclick={on_cam_final.clone()} title="Jump to finished machined part">{"⏭"}</button>
+                                    </div>
+                                    <div class="cam-speed-group" title="Simulation playback speed">
+                                        { for [1.0, 10.0, 50.0, 200.0].into_iter().map(|spd| {
+                                            let active = (*cam_speed - spd).abs() < 0.1;
+                                            let cs = cam_speed.clone();
+                                            html! {
+                                                <button
+                                                    class={classes!("axis-btn", active.then_some("active"))}
+                                                    onclick={Callback::from(move |_| cs.set(spd))}
+                                                >
+                                                    {format!("{spd:.0}×")}
+                                                </button>
+                                            }
+                                        }) }
+                                    </div>
+                                    <span class="cam-time-readout">
+                                        {format!("{} / {}", format_mmss(*cam_time_s), format_mmss(*cam_total_s))}
+                                    </span>
+                                    <span class={classes!("cam-verify-pill", if clean_sim { "ok" } else { "warn" })}>
+                                        { if clean_sim {
+                                            "✓ 0 Collisions · 0 Gouges".to_string()
+                                        } else {
+                                            format!("⚠ {} coll · {} gouge", cam_stats.collision_count, cam_stats.gouge_count)
+                                        }}
+                                    </span>
+                                </div>
+                                <input
+                                    class="cam-scrubber"
+                                    type="range"
+                                    min="0"
+                                    max="1000"
+                                    value={slider_val.to_string()}
+                                    oninput={on_cam_scrub.clone()}
+                                />
+                                <div class="cam-player-meta">
+                                    <span class="cam-op-tag">{(*cam_active_op).clone()}</span>
+                                    <span class="cam-tool-tag">{format!("T{}", *cam_active_tool)}</span>
+                                    <span class="cam-xyz-tag">
+                                        {format!("X {:6.2}  Y {:6.2}  Z {:6.2}", xyz[0], xyz[1], xyz[2])}
+                                    </span>
+                                    <span class="cam-legend">
+                                        <i class="dot cut" />{"Cut"}
+                                        <i class="dot rapid" />{"Rapid"}
+                                        <i class="dot plunge" />{"Plunge"}
+                                        <i class="dot lead" />{"Lead"}
+                                    </span>
+                                </div>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }}
+
+                    { if !in_cam && !hovered_face.is_empty() {
                         html! {
                             <div class="hud-face">
                                 <span>{format!("face: {}", *hovered_face)}</span>
@@ -1598,12 +2391,24 @@ fn App() -> Html {
                         html! {}
                     }}
 
-                    <div class="hud-stats">
-                        <div>{"Volume: "}<strong>{format!("{:.2} mm³", stats.total_volume)}</strong></div>
-                        <div>{"Area:   "}<strong>{format!("{:.2} mm²", stats.total_area)}</strong></div>
-                        <div>{"Size:   "}<strong>{format!("{sx:.1} × {sy:.1} × {sz:.1} mm")}</strong></div>
-                        <div>{"B-rep:  "}<strong>{format!("{} faces · {} edges · {} tris", stats.total_faces, stats.total_edges, stats.total_triangles)}</strong></div>
-                    </div>
+                    { if in_cam {
+                        html! {
+                            <div class="hud-stats hud-stats-cam">
+                                <div>{"Ops:     "}<strong>{format!("{} ops · {} tools", cam_stats.op_count, cam_stats.tool_count)}</strong></div>
+                                <div>{"Removed: "}<strong>{format!("{:.0} mm³", cam_stats.removed_volume)}</strong></div>
+                                <div>{"Moves:   "}<strong>{format!("{} segs · {} lines", cam_stats.segment_count, cam_stats.gcode_lines)}</strong></div>
+                            </div>
+                        }
+                    } else {
+                        html! {
+                            <div class="hud-stats">
+                                <div>{"Volume: "}<strong>{format!("{:.2} mm³", stats.total_volume)}</strong></div>
+                                <div>{"Area:   "}<strong>{format!("{:.2} mm²", stats.total_area)}</strong></div>
+                                <div>{"Size:   "}<strong>{format!("{sx:.1} × {sy:.1} × {sz:.1} mm")}</strong></div>
+                                <div>{"B-rep:  "}<strong>{format!("{} faces · {} edges · {} tris", stats.total_faces, stats.total_edges, stats.total_triangles)}</strong></div>
+                            </div>
+                        }
+                    }}
                 </section>
 
                 { if *show_docs {

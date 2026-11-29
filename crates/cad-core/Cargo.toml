@@ -5,6 +5,12 @@ edition.workspace = true
 
 [dependencies]
 springrep = "2"
+cam-geo = { path = "../../vendor/opencamstudio/cam-geo" }
+cam-cldata = { path = "../../vendor/opencamstudio/cam-cldata" }
+cam-model = { path = "../../vendor/opencamstudio/cam-model" }
+cam-toolpath = { path = "../../vendor/opencamstudio/cam-toolpath" }
+cam-post = { path = "../../vendor/opencamstudio/cam-post" }
+cam-sim = { path = "../../vendor/opencamstudio/cam-sim" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rhai = { version = "1", features = ["metadata"] }

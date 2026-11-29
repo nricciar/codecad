@@ -18,9 +18,13 @@ use springrep::{
     topo::FaceId,
 };
 
-use crate::types::{
-    CadFrame, CadLeg, CadProfile, CadSection, CadSketch, CadSolid, CadVec2, CadVec3, RhaiResult,
-    SceneItem, cad_err, to_f64, to_face_pairs, to_string_list, to_usize, to_vec2, to_vec3,
+use crate::{
+    cam::{CadCamJob, CadCamTool},
+    types::{
+        CadFrame, CadLeg, CadProfile, CadSection, CadSketch, CadSolid, CadVec2, CadVec3,
+        RhaiResult, SceneItem, cad_err, to_f64, to_face_pairs, to_string_list, to_usize, to_vec2,
+        to_vec3,
+    },
 };
 
 fn resolve_faces(solid: &CadSolid, names: Dynamic) -> RhaiResult<Vec<FaceId>> {
@@ -1196,6 +1200,303 @@ mod query_mod {
     }
 }
 
+#[export_module]
+mod cam_mod {
+    use cam_model::ToolKind;
+
+    // ---------------------------------------------------------------------
+    // Tool constructors
+    // ---------------------------------------------------------------------
+
+    /// Create a flat square end mill with diameter `d` (mm).
+    #[rhai_fn(name = "end_mill", return_raw)]
+    pub fn end_mill_1(d: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::EndMill, None)
+    }
+
+    /// Create a flat square end mill with diameter `d` (mm) and options map (`rpm`, `feed`, `plunge`, `flute_len`, `flutes`, `number`).
+    #[rhai_fn(name = "end_mill", return_raw)]
+    pub fn end_mill_2(d: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::EndMill, Some(&opts))
+    }
+
+    /// Create a ball-nose end mill with diameter `d` (mm).
+    #[rhai_fn(name = "ball_mill", return_raw)]
+    pub fn ball_mill_1(d: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::BallMill, None)
+    }
+
+    /// Create a ball-nose end mill with diameter `d` (mm) and options map.
+    #[rhai_fn(name = "ball_mill", return_raw)]
+    pub fn ball_mill_2(d: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::BallMill, Some(&opts))
+    }
+
+    /// Create a bull-nose (corner-radius) end mill with diameter `d` and `corner_r` (mm).
+    #[rhai_fn(name = "bull_mill", return_raw)]
+    pub fn bull_mill_2(d: Dynamic, corner_r: Dynamic) -> RhaiResult<CadCamTool> {
+        let dia = to_f64(d)?;
+        let r = to_f64(corner_r)?;
+        CadCamTool::new(dia, ToolKind::BullNose { corner_radius: r }, None)
+    }
+
+    /// Create a bull-nose end mill with diameter `d`, `corner_r` (mm), and options map.
+    #[rhai_fn(name = "bull_mill", return_raw)]
+    pub fn bull_mill_3(d: Dynamic, corner_r: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        let dia = to_f64(d)?;
+        let r = to_f64(corner_r)?;
+        CadCamTool::new(dia, ToolKind::BullNose { corner_radius: r }, Some(&opts))
+    }
+
+    /// Create a twist drill bit with diameter `d` (mm, 118° point angle).
+    #[rhai_fn(name = "drill_bit", return_raw)]
+    pub fn drill_bit_1(d: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::Drill {
+                point_angle_deg: 118.0,
+            },
+            None,
+        )
+    }
+
+    /// Create a twist drill bit with diameter `d` (mm) and options map (`rpm`, `feed`, `flute_len`, `number`).
+    #[rhai_fn(name = "drill_bit", return_raw)]
+    pub fn drill_bit_2(d: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        let angle = opts
+            .get("angle")
+            .and_then(|v| to_f64(v.clone()).ok())
+            .unwrap_or(118.0);
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::Drill {
+                point_angle_deg: angle,
+            },
+            Some(&opts),
+        )
+    }
+
+    /// Create a chamfer mill with cutting diameter `d` (mm) and full included angle `angle_deg` (e.g. 90).
+    #[rhai_fn(name = "chamfer_mill", return_raw)]
+    pub fn chamfer_mill_2(d: Dynamic, angle_deg: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::ChamferMill {
+                included_angle_deg: to_f64(angle_deg)?,
+                tip_diameter: 0.0,
+            },
+            None,
+        )
+    }
+
+    /// Create a chamfer mill with diameter `d`, included angle `angle_deg`, and options map (`tip_diameter`, `rpm`, `feed`, `number`).
+    #[rhai_fn(name = "chamfer_mill", return_raw)]
+    pub fn chamfer_mill_3(d: Dynamic, angle_deg: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::ChamferMill {
+                included_angle_deg: to_f64(angle_deg)?,
+                tip_diameter: 0.0,
+            },
+            Some(&opts),
+        )
+    }
+
+    /// Create a face/shell mill with diameter `d` (mm).
+    #[rhai_fn(name = "face_mill", return_raw)]
+    pub fn face_mill_1(d: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::FaceMill, None)
+    }
+
+    /// Create a face/shell mill with diameter `d` (mm) and options map.
+    #[rhai_fn(name = "face_mill", return_raw)]
+    pub fn face_mill_2(d: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(to_f64(d)?, ToolKind::FaceMill, Some(&opts))
+    }
+
+    /// Create a carving V-bit with diameter `d` (mm) and full included V angle `angle_deg` (e.g. 60 or 90).
+    #[rhai_fn(name = "v_bit", return_raw)]
+    pub fn v_bit_2(d: Dynamic, angle_deg: Dynamic) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::VBit {
+                included_angle_deg: to_f64(angle_deg)?,
+                tip_radius: 0.0,
+            },
+            None,
+        )
+    }
+
+    /// Create a carving V-bit with diameter `d`, V angle `angle_deg`, and options map (`tip_radius`, `rpm`, `feed`, `number`).
+    #[rhai_fn(name = "v_bit", return_raw)]
+    pub fn v_bit_3(d: Dynamic, angle_deg: Dynamic, opts: Map) -> RhaiResult<CadCamTool> {
+        CadCamTool::new(
+            to_f64(d)?,
+            ToolKind::VBit {
+                included_angle_deg: to_f64(angle_deg)?,
+                tip_radius: 0.0,
+            },
+            Some(&opts),
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // CAM Job setup & operations
+    // ---------------------------------------------------------------------
+
+    /// Create a 2.5D CAM manufacturing job targeting `part` with default stock bounds.
+    #[rhai_fn(name = "cam_job", return_raw)]
+    pub fn cam_job_1(part: CadSolid) -> RhaiResult<CadCamJob> {
+        CadCamJob::new(part, None)
+    }
+
+    /// Create a 2.5D CAM job targeting `part` with setup options (`stock_margin`, `stock_top`, `stock_bottom`, `clearance`, `retract`, `origin`, `post`, `rpm`, `sim_resolution`).
+    #[rhai_fn(name = "cam_job", return_raw)]
+    pub fn cam_job_2(part: CadSolid, opts: Map) -> RhaiResult<CadCamJob> {
+        CadCamJob::new(part, Some(&opts))
+    }
+
+    /// Add a facing operation across the top of the raw stock down to the part top.
+    #[rhai_fn(name = "face", return_raw)]
+    pub fn job_face_1(job: &mut CadCamJob, tool: CadCamTool) -> RhaiResult<CadCamJob> {
+        job.add_face(&tool, None)?;
+        Ok(job.clone())
+    }
+
+    /// Add a facing operation with options (`depth`, `face`, `stepdown`, `overlap`, `overshoot`, `direction`, `feed`, `rpm`, `name`).
+    #[rhai_fn(name = "face", return_raw)]
+    pub fn job_face_2(job: &mut CadCamJob, tool: CadCamTool, opts: Map) -> RhaiResult<CadCamJob> {
+        job.add_face(&tool, Some(&opts))?;
+        Ok(job.clone())
+    }
+
+    /// Clear a pocket by planar face name (e.g. `"pocket.floor"`) or `Profile` using default stepdown/plunge.
+    #[rhai_fn(name = "pocket", return_raw)]
+    pub fn job_pocket_2(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_pocket(&tool, target, None)?;
+        Ok(job.clone())
+    }
+
+    /// Clear a pocket by face name(s) or `Profile` with options (`stepdown`, `engagement` / `adaptive: true`, `overlap`, `finish`, `plunge`, `lead_in`, `lead_out`, `depth`, `feed`, `climb`, `name`).
+    #[rhai_fn(name = "pocket", return_raw)]
+    pub fn job_pocket_3(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+        opts: Map,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_pocket(&tool, target, Some(&opts))?;
+        Ok(job.clone())
+    }
+
+    /// Profile (contour) the outer silhouette of the part with default cutting parameters.
+    #[rhai_fn(name = "profile", return_raw)]
+    pub fn job_profile_1(job: &mut CadCamJob, tool: CadCamTool) -> RhaiResult<CadCamJob> {
+        job.add_profile(&tool, None, None)?;
+        Ok(job.clone())
+    }
+
+    /// Profile (contour) a named face boundary, `"silhouette"`, or `Profile` (or pass an options map to profile the silhouette).
+    #[rhai_fn(name = "profile", return_raw)]
+    pub fn job_profile_2(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target_or_opts: Dynamic,
+    ) -> RhaiResult<CadCamJob> {
+        if let Some(opts) = target_or_opts.clone().try_cast::<Map>() {
+            job.add_profile(&tool, None, Some(&opts))?;
+        } else {
+            job.add_profile(&tool, Some(target_or_opts), None)?;
+        }
+        Ok(job.clone())
+    }
+
+    /// Profile (contour) a named face, `"silhouette"`, or `Profile` with options (`side`: `"outside"|"inside"|"on"`, `stepdown`, `stepover`, `engagement`/`adaptive`, `finish`, `depth`, `plunge`, `lead_in`, `lead_out`, `feed`, `name`).
+    #[rhai_fn(name = "profile", return_raw)]
+    pub fn job_profile_3(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+        opts: Map,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_profile(&tool, Some(target), Some(&opts))?;
+        Ok(job.clone())
+    }
+
+    /// Drill cylindrical holes matched by face name(s) (e.g. `"bolt.side"`) or `[[x, y], ...]` points.
+    #[rhai_fn(name = "drill", return_raw)]
+    pub fn job_drill_2(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_drill(&tool, target, None)?;
+        Ok(job.clone())
+    }
+
+    /// Drill cylindrical holes with options (`peck`, `dwell`, `depth`, `start_offset`, `feed`, `rpm`, `name`).
+    #[rhai_fn(name = "drill", return_raw)]
+    pub fn job_drill_3(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+        opts: Map,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_drill(&tool, target, Some(&opts))?;
+        Ok(job.clone())
+    }
+
+    /// Chamfer (bevel) the closed edge of a named planar face or `Profile` with a chamfer mill or V-bit.
+    #[rhai_fn(name = "chamfer", return_raw)]
+    pub fn job_chamfer_2(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_chamfer(&tool, target, None)?;
+        Ok(job.clone())
+    }
+
+    /// Chamfer a face boundary or `Profile` with options (`width`, `side`, `depth`, `top_z`, `feed`, `rpm`, `name`).
+    #[rhai_fn(name = "chamfer", return_raw)]
+    pub fn job_chamfer_3(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+        opts: Map,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_chamfer(&tool, target, Some(&opts))?;
+        Ok(job.clone())
+    }
+
+    /// Engrave along a `Profile` or planar face boundary using a V-bit.
+    #[rhai_fn(name = "engrave", return_raw)]
+    pub fn job_engrave_2(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_engrave(&tool, target, None)?;
+        Ok(job.clone())
+    }
+
+    /// Engrave along a `Profile` or face boundary with options (`depth`, `stepdown`, `closed`, `top_z`, `feed`, `rpm`, `name`).
+    #[rhai_fn(name = "engrave", return_raw)]
+    pub fn job_engrave_3(
+        job: &mut CadCamJob,
+        tool: CadCamTool,
+        target: Dynamic,
+        opts: Map,
+    ) -> RhaiResult<CadCamJob> {
+        job.add_engrave(&tool, target, Some(&opts))?;
+        Ok(job.clone())
+    }
+}
+
 pub const DEFAULT_PALETTE: &[&str] = &[
     "#5b9bd5", // CAD steel blue
     "#e08b49", // anodized copper
@@ -1208,6 +1509,7 @@ pub const DEFAULT_PALETTE: &[&str] = &[
 pub fn build_engine(
     scene: Option<Rc<RefCell<Vec<SceneItem>>>>,
     logs: Option<Rc<RefCell<Vec<String>>>>,
+    cam_out: Option<Rc<RefCell<Option<CadCamJob>>>>,
 ) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(500_000);
@@ -1222,6 +1524,8 @@ pub fn build_engine(
     engine.register_type_with_name::<CadLeg>("Leg");
     engine.register_type_with_name::<CadSection>("Section");
     engine.register_type_with_name::<CadSolid>("Solid");
+    engine.register_type_with_name::<CadCamTool>("CamTool");
+    engine.register_type_with_name::<CadCamJob>("CamJob");
 
     engine.register_global_module(exported_module!(math_mod).into());
     engine.register_global_module(exported_module!(profile_mod).into());
@@ -1230,8 +1534,9 @@ pub fn build_engine(
     engine.register_global_module(exported_module!(boolean_mod).into());
     engine.register_global_module(exported_module!(modify_mod).into());
     engine.register_global_module(exported_module!(query_mod).into());
+    engine.register_global_module(exported_module!(cam_mod).into());
 
-    // Register scene-collection helpers `show(...)` with docs/metadata!
+    // Register scene-collection helpers `show(...)` & `show_cam(...)`!
     let scene_for_1 = scene.clone();
     engine
         .register_fn("show", move |solid: CadSolid| {
@@ -1270,6 +1575,11 @@ pub fn build_engine(
                         solid,
                     });
                 }
+            }
+        })
+        .register_fn("show_cam", move |job: CadCamJob| {
+            if let Some(ref slot) = cam_out {
+                *slot.borrow_mut() = Some(job);
             }
         });
 

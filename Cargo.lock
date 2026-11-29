@@ -54,6 +54,12 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cad-core"
 version = "0.1.0"
 dependencies = [
+ "cam-cldata",
+ "cam-geo",
+ "cam-model",
+ "cam-post",
+ "cam-sim",
+ "cam-toolpath",
  "rhai",
  "serde",
  "serde_json",
@@ -74,6 +80,58 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "yew",
+]
+
+[[package]]
+name = "cam-cldata"
+version = "0.1.0"
+
+[[package]]
+name = "cam-geo"
+version = "0.1.0"
+dependencies = [
+ "i_overlay",
+ "serde",
+]
+
+[[package]]
+name = "cam-model"
+version = "0.1.0"
+dependencies = [
+ "cam-cldata",
+ "cam-geo",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cam-post"
+version = "0.1.0"
+dependencies = [
+ "cam-cldata",
+ "cam-model",
+ "serde",
+]
+
+[[package]]
+name = "cam-sim"
+version = "0.1.0"
+dependencies = [
+ "cam-cldata",
+ "cam-geo",
+ "cam-model",
+ "cam-toolpath",
+]
+
+[[package]]
+name = "cam-toolpath"
+version = "0.1.0"
+dependencies = [
+ "cam-cldata",
+ "cam-geo",
+ "cam-model",
+ "cam-post",
+ "cam-sim",
 ]
 
 [[package]]
@@ -482,6 +540,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "i_float"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "519b2780a1187eeed09145e5d168863c87f0d704abe84084206ebd897f99c6dc"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "i_key_sort"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c6c58d0c60705e66264ce0f788a69a2f21472aeb8188559e7c8c619dbdc10fa"
+
+[[package]]
+name = "i_overlay"
+version = "7.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f81c420ea4051810d3efb8d4ec5198ff3e018a236ba43173dd768830e02fa2df"
+dependencies = [
+ "i_float",
+ "i_key_sort",
+ "i_shape",
+ "i_tree",
+]
+
+[[package]]
+name = "i_shape"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90b2ee7bae072887c579a2f2fd2a7fa1c29cceecfae1998ef940061c5570afff"
+dependencies = [
+ "i_float",
+]
+
+[[package]]
+name = "i_tree"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "180cbc5c4af5d8f57b8096c3cf39efdac3642ece00ca54710db44db3536baed4"
+
+[[package]]
 name = "implicit-clone"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -533,6 +633,12 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "memchr"

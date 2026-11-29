@@ -1,7 +1,16 @@
-use cad_core::{evaluate, export_step, export_stl, tess::PartMesh};
-use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array};
+use std::cell::RefCell;
+
+use cad_core::{
+    CamCachedPost, evaluate, evaluate_cam, export_step, export_stl, parse_post_kind, post_kind_id,
+    tess::PartMesh,
+};
+use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint32Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
+
+thread_local! {
+    static CACHED_CAM: RefCell<Option<CamCachedPost>> = const { RefCell::new(None) };
+}
 
 fn set_prop(obj: &Object, key: &str, val: &JsValue) {
     let _ = Reflect::set(obj, &JsValue::from_str(key), val);
@@ -87,6 +96,17 @@ fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
             set_prop(&resp, "ok", &JsValue::from_bool(res.ok));
             set_prop(&resp, "autoFit", &JsValue::from_bool(auto_fit));
             set_prop(&resp, "evalMs", &JsValue::from_f64(eval_ms));
+            set_prop(&resp, "hasCam", &JsValue::from_bool(res.has_cam));
+            set_prop(
+                &resp,
+                "camOpCount",
+                &JsValue::from_f64(res.cam_op_count as f64),
+            );
+            set_prop(
+                &resp,
+                "camDefaultPost",
+                &JsValue::from_str(&res.cam_default_post),
+            );
 
             let parts_arr = Array::new();
             for part in &res.parts {
@@ -106,6 +126,95 @@ fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
             set_prop(&resp, "statsJson", &JsValue::from_str(&stats_json));
 
             let _ = scope.post_message_with_transfer(&resp, &transfers);
+        }
+        "build_cam" => {
+            let script = get_str(&data, "script");
+            let post_str = get_str(&data, "post");
+            let post_opt = if post_str.trim().is_empty() {
+                None
+            } else {
+                Some(post_str.as_str())
+            };
+
+            let t0 = worker_now_ms(scope);
+            let out = evaluate_cam(&script, post_opt);
+            let build_ms = worker_now_ms(scope) - t0;
+
+            CACHED_CAM.with(|c| {
+                *c.borrow_mut() = out.cached_program.clone();
+            });
+
+            let resp = Object::new();
+            let transfers = Array::new();
+
+            set_prop(&resp, "kind", &JsValue::from_str("camResult"));
+            set_prop(&resp, "id", &JsValue::from_f64(id));
+            set_prop(&resp, "ok", &JsValue::from_bool(out.ok));
+            set_prop(&resp, "buildMs", &JsValue::from_f64(build_ms));
+            set_prop(
+                &resp,
+                "postKind",
+                &JsValue::from_str(post_kind_id(out.post_kind)),
+            );
+            set_prop(&resp, "gcode", &JsValue::from_str(&out.gcode));
+
+            let bp_pos = Float32Array::from(out.backplot_positions.as_slice());
+            let bp_kinds = Uint8Array::from(out.backplot_kinds.as_slice());
+            let st_pos = Float32Array::from(out.final_stock.positions.as_slice());
+            let st_nrm = Float32Array::from(out.final_stock.normals.as_slice());
+            let st_idx = Uint32Array::from(out.final_stock.indices.as_slice());
+
+            transfers.push(&bp_pos.buffer());
+            transfers.push(&bp_kinds.buffer());
+            transfers.push(&st_pos.buffer());
+            transfers.push(&st_nrm.buffer());
+            transfers.push(&st_idx.buffer());
+
+            set_prop(&resp, "backplotPositions", &bp_pos);
+            set_prop(&resp, "backplotKinds", &bp_kinds);
+            set_prop(&resp, "stockPositions", &st_pos);
+            set_prop(&resp, "stockNormals", &st_nrm);
+            set_prop(&resp, "stockIndices", &st_idx);
+
+            let diags_json =
+                serde_json::to_string(&out.diagnostics).unwrap_or_else(|_| "[]".into());
+            let stats_json = serde_json::to_string(&out.stats).unwrap_or_else(|_| "{}".into());
+            let timeline_json =
+                serde_json::to_string(&out.timeline).unwrap_or_else(|_| "{}".into());
+
+            set_prop(&resp, "diagnosticsJson", &JsValue::from_str(&diags_json));
+            set_prop(&resp, "statsJson", &JsValue::from_str(&stats_json));
+            set_prop(&resp, "timelineJson", &JsValue::from_str(&timeline_json));
+
+            let _ = scope.post_message_with_transfer(&resp, &transfers);
+        }
+        "repost_cam" => {
+            let post_str = get_str(&data, "post");
+            let resp = Object::new();
+            set_prop(&resp, "kind", &JsValue::from_str("repostResult"));
+            set_prop(&resp, "id", &JsValue::from_f64(id));
+
+            let result = match parse_post_kind(&post_str) {
+                Ok(pk) => CACHED_CAM.with(|c| match c.borrow().as_ref() {
+                    Some(cached) => cached.post(pk).map(|gc| (post_kind_id(pk), gc)),
+                    None => Err("no CAM toolpath cached yet".into()),
+                }),
+                Err(e) => Err(e.to_string()),
+            };
+
+            match result {
+                Ok((pk_id, gcode)) => {
+                    set_prop(&resp, "ok", &JsValue::from_bool(true));
+                    set_prop(&resp, "postKind", &JsValue::from_str(pk_id));
+                    set_prop(&resp, "gcode", &JsValue::from_str(&gcode));
+                }
+                Err(err) => {
+                    set_prop(&resp, "ok", &JsValue::from_bool(false));
+                    set_prop(&resp, "postKind", &JsValue::from_str(&post_str));
+                    set_prop(&resp, "error", &JsValue::from_str(&err));
+                }
+            }
+            let _ = scope.post_message(&resp);
         }
         "export_step" => {
             let script = get_str(&data, "script");
