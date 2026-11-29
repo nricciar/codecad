@@ -166,6 +166,42 @@ body {
   background: rgba(240, 106, 106, 0.12);
 }
 
+.status-pill.busy {
+  color: var(--warn);
+  border-color: rgba(229, 181, 84, 0.4);
+  background: rgba(229, 181, 84, 0.12);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spinner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  animation: pulse-dot 0.9s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+.cancel-btn {
+  background: transparent;
+  border: none;
+  color: var(--warn);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+  line-height: 1;
+}
+
+.cancel-btn:hover {
+  color: #fff;
+}
+
 /* Main workspace split */
 .workspace {
   flex: 1;

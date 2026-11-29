@@ -3,6 +3,25 @@ use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url};
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = initWorker)]
+    pub fn init_worker(
+        on_busy: &Closure<dyn FnMut(bool)>,
+        on_eval_done: &Closure<dyn FnMut(bool, f64, String, String, String, String)>,
+        on_export_done: &Closure<dyn FnMut(bool, String, String, String, String)>,
+    );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestEval)]
+    pub fn request_eval(script: &str, quality: f64, auto_fit: bool);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = cancelEval)]
+    pub fn cancel_eval();
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestExportStep)]
+    pub fn request_export_step(script: &str, filename: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestExportStl)]
+    pub fn request_export_stl(script: &str, quality: f64, filename: &str);
+
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = mountEditor)]
     pub fn mount_editor(
         container: &web_sys::Element,
@@ -18,9 +37,6 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setEditorDiagnostics)]
     pub fn set_editor_diagnostics(diags_json: &str);
 
-    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setLiveFaceNames)]
-    pub fn set_live_face_names(names_json: &str);
-
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = insertAtCursor)]
     pub fn insert_at_cursor(text: &str);
 
@@ -33,9 +49,6 @@ extern "C" {
         on_face_hover: &Closure<dyn FnMut(String)>,
         on_face_click: &Closure<dyn FnMut(String)>,
     );
-
-    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = updateScene)]
-    pub fn update_scene(parts: JsValue, auto_fit: bool);
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setCameraView)]
     pub fn set_camera_view(mode: &str);
@@ -51,13 +64,6 @@ pub fn is_bridge_ready() -> bool {
     js_sys::Reflect::get(&win, &JsValue::from_str("CodeCadBridge"))
         .map(|v| !v.is_undefined() && !v.is_null())
         .unwrap_or(false)
-}
-
-pub fn now_ms() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.performance())
-        .map(|p| p.now())
-        .unwrap_or(0.0)
 }
 
 pub fn download_text_file(filename: &str, content: &str, mime: &str) {

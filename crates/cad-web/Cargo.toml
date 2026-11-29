@@ -3,6 +3,14 @@ name = "cad-web"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "cad-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "cad-worker"
+path = "src/bin/cad_worker.rs"
+
 [dependencies]
 cad-core = { path = "../cad-core" }
 yew = { version = "0.23", features = ["csr"] }
@@ -19,6 +27,8 @@ web-sys = { version = "0.3", features = [
     "Blob",
     "BlobPropertyBag",
     "Url",
+    "DedicatedWorkerGlobalScope",
+    "MessageEvent",
     "console",
 ] }
 serde = { version = "1", features = ["derive"] }

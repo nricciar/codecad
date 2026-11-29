@@ -10,6 +10,64 @@ pub struct ExampleScript {
 
 pub const EXAMPLES: &[ExampleScript] = &[
     ExampleScript {
+        id: "flanged_tube",
+        title: "Flanged Tube (Spool)",
+        description: "The springrep homepage hero part — dual flanges, root fillets & 12 bolt holes",
+        code: r##"// Flanged Tube (springrep landing page hero part)
+// Tip: hover any 3D face to inspect its springrep name,
+// and click a face to insert its name at your cursor!
+
+let len    = 56.0;
+let flange = 6.0;
+let top_z  = len - flange;
+
+fn disc(d, z, h, tag) {
+    circle(d).extrude(xy().translate(0, 0, z), h, tag)
+}
+
+// 1. Bottom flange + central tube + top flange
+let body = disc(64, 0, flange, "base")
+         + disc(28, flange, top_z - flange, "tube")
+         + disc(64, top_z, flange, "top");
+
+// 2. Fillet both tube-to-flange roots (r = 4 mm)
+let body = body.fillet(
+    [["base.end", "tube.side"], ["top.start", "tube.side"]],
+    4.0,
+    "root"
+);
+
+// 3. Cut the 21 mm bore through the center
+let body = body - disc(21, -1, len + 2, "bore");
+
+// 4. Cut 6 bolt holes on each flange (12 total) at R = 24.5 mm
+let holes = [];
+for z in [-1.0, top_z - 1.0] {
+    for i in 0..6 {
+        let a = deg(i * 60.0);
+        let x = 24.5 * a.cos();
+        let y = 24.5 * a.sin();
+        holes.push(
+            circle_at(x, y, 6.6).extrude(xy().translate(0, 0, z), flange + 2, "bolt")
+        );
+    }
+}
+let body = diff_all(body, holes);
+
+// 5. Chamfer both ends of the bore
+let part = body.chamfer(
+    [["base.start", "bore.side"], ["top.end", "bore.side"]],
+    1.5,
+    "lead"
+);
+
+print(`Volume: ${part.volume()} mm³`);
+print(`Faces:  ${part.face_count()}`);
+
+part
+"##,
+    },
+    ExampleScript {
         id: "bracket",
         title: "Filleted Bracket",
         description: "Rounded plate, central bore, mounting holes & named-edge fillets",

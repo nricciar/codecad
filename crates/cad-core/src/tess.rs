@@ -125,6 +125,7 @@ pub fn tessellate_item(
     }
 
     // Sample exact B-rep edge curves for crisp CAD edge rendering.
+    // Skip seam edges where a closed surface (cylinder, sphere, torus, fillet) meets itself.
     let mut edge_positions: Vec<f32> = Vec::new();
     let mut edge_count = 0usize;
     for eid in brep.edge_ids() {
@@ -132,6 +133,10 @@ pub fn tessellate_item(
         let Some(curve) = &edge.curve else {
             continue;
         };
+        let uses = brep.edge_uses(eid);
+        if uses.len() == 2 && brep.coedge_face(uses[0]) == brep.coedge_face(uses[1]) {
+            continue;
+        }
         edge_count += 1;
         let params = mesh::edge_params(curve, edge.range.0, edge.range.1, &opt);
         if params.len() < 2 {

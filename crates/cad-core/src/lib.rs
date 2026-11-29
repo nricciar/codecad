@@ -48,6 +48,12 @@ pub struct EvalResult {
 pub struct ApiDocEntry {
     pub name: String,
     pub kind: String,
+    /// Receiver CAD type if this is a method (e.g. `"Solid"`, `"Profile"`, `"Sketch"`, `"Frame"`).
+    pub receiver: Option<String>,
+    /// Cleaned return CAD type (e.g. `"Solid"`, `"Profile"`, `"f64"`).
+    pub returns: String,
+    /// Parameter names (excluding `self` receiver for methods), used for snippet completion.
+    pub param_names: Vec<String>,
     pub signature: String,
     pub doc: String,
 }
@@ -258,11 +264,11 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
             if name.is_empty()
                 || name.starts_with("get$")
                 || name.starts_with("set$")
-                || matches!(name, "+" | "-" | "*" | "/" | "&")
+                || matches!(name, "+" | "-" | "*" | "/" | "&" | "show" | "show_named")
             {
                 continue;
             }
-            let params: Vec<String> = f
+            let parsed_params: Vec<(String, String)> = f
                 .get("params")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -270,8 +276,7 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
                         .map(|p| {
                             let pn = p.get("name").and_then(|s| s.as_str()).unwrap_or("_");
                             let pt = p.get("type").and_then(|s| s.as_str()).unwrap_or("any");
-                            let clean_t = clean_type_name(pt);
-                            format!("{pn}: {clean_t}")
+                            (pn.to_string(), friendly_param_type(pn, pt))
                         })
                         .collect()
                 })
@@ -283,23 +288,44 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
                 .map(clean_type_name)
                 .unwrap_or_else(|| "()".into());
 
-            // Methods take `Solid`, `Profile`, `Sketch`, `Frame` as their first parameter.
-            let is_method = params
-                .first()
-                .map(|p| {
-                    p.ends_with(": Solid")
-                        || p.ends_with(": Profile")
-                        || p.ends_with(": Sketch")
-                        || p.ends_with(": Frame")
-                })
-                .unwrap_or(false);
+            // Methods take `Solid`, `Profile`, `Sketch`, `Frame` (as `&mut`) as their first parameter.
+            // Note: free functions like `section(profile, frame)` or `diff_all(target, tools)`
+            // take owned values; check the raw type for `&mut` or known method names.
+            let first_raw_type = f
+                .get("params")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|p| p.get("type"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
 
-            let sig = if is_method && params.len() >= 1 {
-                let recv = params[0].split(": ").nth(1).unwrap_or("T");
-                let rest = params[1..].join(", ");
-                format!("{recv}.{name}({rest}) -> {ret}")
+            let receiver = if first_raw_type.starts_with("&mut ") {
+                parsed_params.first().map(|(_, ty)| ty.clone())
             } else {
-                format!("{name}({}) -> {ret}", params.join(", "))
+                None
+            };
+
+            let is_method = receiver.is_some();
+
+            let param_names: Vec<String> = if is_method {
+                parsed_params.iter().skip(1).map(|(n, _)| n.clone()).collect()
+            } else {
+                parsed_params.iter().map(|(n, _)| n.clone()).collect()
+            };
+
+            let sig = if let Some(ref recv) = receiver {
+                let rest: Vec<String> = parsed_params
+                    .iter()
+                    .skip(1)
+                    .map(|(n, t)| format!("{n}: {t}"))
+                    .collect();
+                format!("{recv}.{name}({}) -> {ret}", rest.join(", "))
+            } else {
+                let all: Vec<String> = parsed_params
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {t}"))
+                    .collect();
+                format!("{name}({}) -> {ret}", all.join(", "))
             };
 
             let doc = f
@@ -318,6 +344,9 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
                 entries.push(ApiDocEntry {
                     name: name.to_string(),
                     kind: if is_method { "method" } else { "function" }.into(),
+                    receiver,
+                    returns: ret,
+                    param_names,
                     signature: sig,
                     doc,
                 });
@@ -326,19 +355,22 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
     }
 
     // Add closure-registered scene/logging helpers with explicit docs
-    for (name, sig, doc) in [
+    for (name, pnames, sig, doc) in [
         (
             "show",
+            vec!["solid"],
             "show(solid: Solid, color?: string)",
             "Add a solid to the 3D scene (with optional hex color like \"#4b8ec8\").",
         ),
         (
             "show_named",
+            vec!["solid", "name", "color"],
             "show_named(solid: Solid, name: string, color: string)",
             "Add a named, colored solid to the 3D scene and STEP assembly.",
         ),
         (
             "print",
+            vec!["message"],
             "print(message: any)",
             "Log a message or measurement into the output console.",
         ),
@@ -346,6 +378,9 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
         entries.push(ApiDocEntry {
             name: name.into(),
             kind: "function".into(),
+            receiver: None,
+            returns: "()".into(),
+            param_names: pnames.into_iter().map(String::from).collect(),
             signature: sig.into(),
             doc: doc.into(),
         });
@@ -355,16 +390,45 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
     entries
 }
 
+fn friendly_param_type(param_name: &str, raw_type: &str) -> String {
+    let cleaned = clean_type_name(raw_type);
+    if cleaned != "num" {
+        return cleaned;
+    }
+    match param_name {
+        "pairs" => "edge_pairs".into(),
+        "faces" | "open_faces" => "face_names".into(),
+        "origin" | "axis" | "dir" | "normal" | "z_dir" | "x_hint" | "apex" => "vec3".into(),
+        _ => cleaned,
+    }
+}
+
 fn clean_type_name(raw: &str) -> String {
-    let s = raw.trim().trim_start_matches("&mut ").trim_start_matches('&');
-    match s {
+    let mut s = raw.trim();
+    // Unwrap RhaiResult<T> or Result<T, E>
+    if let Some(inner) = s.strip_prefix("RhaiResult<").and_then(|x| x.strip_suffix('>')) {
+        s = inner.trim();
+    } else if let Some(inner) = s.strip_prefix("Result<").and_then(|x| x.strip_suffix('>')) {
+        s = inner.split(',').next().unwrap_or(inner).trim();
+    }
+    s = s.trim_start_matches("&mut ").trim_start_matches('&').trim();
+    let short = s.rsplit("::").next().unwrap_or(s);
+    match short {
+        "CadSolid" | "Solid" => "Solid".into(),
+        "CadProfile" | "Profile" => "Profile".into(),
+        "CadSketch" | "Sketch" => "Sketch".into(),
+        "CadFrame" | "Frame" => "Frame".into(),
+        "CadVec2" | "Vec2" => "Vec2".into(),
+        "CadVec3" | "Vec3" => "Vec3".into(),
+        "CadLeg" | "Leg" => "Leg".into(),
+        "CadSection" | "Section" => "Section".into(),
         "Dynamic" => "num".into(),
-        "ImmutableString" | "str" => "string".into(),
+        "ImmutableString" | "str" | "String" => "string".into(),
         "Array" => "array".into(),
         "Map" => "map".into(),
         "i64" | "INT" => "int".into(),
         "f64" | "FLOAT" => "float".into(),
-        other => other.rsplit("::").next().unwrap_or(other).into(),
+        other => other.into(),
     }
 }
 
@@ -429,9 +493,16 @@ mod tests {
     #[test]
     fn metadata_contains_documented_cad_functions() {
         let docs = api_docs();
-        assert!(docs.iter().any(|d| d.name == "extrude" && !d.doc.is_empty()));
-        assert!(docs.iter().any(|d| d.name == "fillet" && !d.doc.is_empty()));
-        assert!(docs.iter().any(|d| d.name == "shell" && !d.doc.is_empty()));
-        assert!(docs.iter().any(|d| d.name == "loft" && !d.doc.is_empty()));
+        for d in &docs {
+            println!("{:8} recv={:?} ret={}  {}", d.kind, d.receiver, d.returns, d.signature);
+        }
+        assert!(docs.iter().any(|d| d.name == "cylinder" && d.kind == "function" && d.returns == "Solid"));
+        assert!(docs.iter().any(|d| d.name == "translate" && d.receiver.as_deref() == Some("Solid") && d.returns == "Solid"));
+        assert!(docs.iter().any(|d| d.name == "translate" && d.receiver.as_deref() == Some("Frame") && d.returns == "Frame"));
+        assert!(docs.iter().any(|d| d.name == "extrude" && d.receiver.as_deref() == Some("Profile") && d.returns == "Solid"));
+        assert!(docs.iter().any(|d| d.name == "fillet" && d.receiver.as_deref() == Some("Solid") && !d.doc.is_empty()));
+        assert!(docs.iter().any(|d| d.name == "line_to" && d.receiver.as_deref() == Some("Sketch") && d.returns == "Sketch"));
+        assert!(docs.iter().any(|d| d.name == "shell" && d.receiver.as_deref() == Some("Solid")));
+        assert!(docs.iter().any(|d| d.name == "loft" && d.kind == "function" && d.returns == "Solid"));
     }
 }
