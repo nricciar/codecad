@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CodeCAD — Rhai + springrep Studio</title>
   <link data-trunk rel="css" href="static/style.css" />
-  <link data-trunk rel="copy-file" href="static/bridge.js" />
   <script type="importmap">
   {
     "imports": {
@@ -22,7 +21,7 @@
     }
   }
   </script>
-  <script type="module" src="bridge.js"></script>
+  <link data-trunk rel="inline" type="module" href="static/bridge.js" />
 </head>
 <body>
   <link data-trunk rel="rust" data-bin="cad-web" data-type="main" data-wasm-opt="0" />

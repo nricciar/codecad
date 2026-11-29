@@ -29,7 +29,14 @@ extern "C" {
         api_docs_json: &str,
         on_change: &Closure<dyn FnMut(String)>,
         on_run: &Closure<dyn FnMut()>,
+        on_save: &Closure<dyn FnMut()>,
     );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = focusEditor)]
+    pub fn focus_editor();
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = openTextFile)]
+    pub fn open_text_file(on_loaded: &Closure<dyn FnMut(String, String)>);
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setEditorCode)]
     pub fn set_editor_code(code: &str);
@@ -49,6 +56,9 @@ extern "C" {
         on_face_hover: &Closure<dyn FnMut(String)>,
         on_face_click: &Closure<dyn FnMut(String)>,
     );
+
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = clearScene)]
+    pub fn clear_scene();
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = highlightFaceName)]
     pub fn highlight_face_name(name: &str);

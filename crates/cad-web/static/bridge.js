@@ -43,7 +43,7 @@ function spawnWorker() {
   workerReady = false;
   evalInFlight = false;
 
-  const url = new URL("cad-worker_loader.js", import.meta.url);
+  const url = new URL("cad-worker_loader.js", document.baseURI);
   worker = new Worker(url);
 
   worker.onmessage = (ev) => {
@@ -541,7 +541,7 @@ const cadHoverTooltip = hoverTooltip((view, pos) => {
   };
 });
 
-function mountEditor(container, initialCode, apiDocsJson, onChange, onRunShortcut) {
+function mountEditor(container, initialCode, apiDocsJson, onChange, onRunShortcut, onSaveShortcut) {
   if (editorView) {
     editorView.destroy();
     editorView = null;
@@ -552,11 +552,18 @@ function mountEditor(container, initialCode, apiDocsJson, onChange, onRunShortcu
     buildDocsIndex([]);
   }
 
-  const runKeymap = keymap.of([
+  const shortcutKeymap = keymap.of([
     {
       key: "Mod-Enter",
       run: () => {
         if (onRunShortcut) onRunShortcut();
+        return true;
+      },
+    },
+    {
+      key: "Mod-s",
+      run: () => {
+        if (onSaveShortcut) onSaveShortcut();
         return true;
       },
     },
@@ -575,7 +582,7 @@ function mountEditor(container, initialCode, apiDocsJson, onChange, onRunShortcu
         maxRenderedOptions: 40,
       }),
       cadHoverTooltip,
-      runKeymap,
+      shortcutKeymap,
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !suppressChange && onChange) {
           onChange(update.state.doc.toString());
@@ -585,6 +592,27 @@ function mountEditor(container, initialCode, apiDocsJson, onChange, onRunShortcu
   });
 
   editorView = new EditorView({ state, parent: container });
+}
+
+function focusEditor() {
+  if (editorView) editorView.focus();
+}
+
+function openTextFile(onLoaded) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".rhai,.cad,.txt,text/plain";
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      if (onLoaded) onLoaded(file.name || "imported.rhai", content);
+    } catch (err) {
+      console.error("Failed to read imported file:", err);
+    }
+  };
+  input.click();
 }
 
 function setEditorCode(code) {
@@ -1342,6 +1370,13 @@ function mountViewport(container, onFaceHover, onFaceClick) {
 
   vpState = {
     updateParts,
+    clearScene() {
+      clearMeshes();
+      currentBounds = new THREE.Box3();
+      hasFramedOnce = false;
+      updateClipPlaneGeometry();
+      requestRender();
+    },
     highlightFaceName: highlightByFaceName,
     setClipPlane(enabled, axis, t, flip) {
       clipState = {
@@ -1393,12 +1428,17 @@ window.CodeCadBridge = {
   requestExportStep,
   requestExportStl,
   mountEditor,
+  focusEditor,
+  openTextFile,
   setEditorCode,
   setEditorDiagnostics,
   setLiveFaceNames,
   insertAtCursor,
   jumpToLine,
   mountViewport,
+  clearScene() {
+    if (vpState) vpState.clearScene();
+  },
   highlightFaceName(name) {
     if (vpState) vpState.highlightFaceName(name || "");
   },

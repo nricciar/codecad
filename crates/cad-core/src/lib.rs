@@ -1,9 +1,14 @@
 pub mod bindings;
+pub mod doc;
 pub mod examples;
 pub mod params;
 pub mod tess;
 pub mod types;
 
+pub use doc::{
+    disambiguate_names, next_unique_name, parse_script_name, sanitize_filename_stem,
+    set_script_name,
+};
 pub use params::{ScriptParam, parse_params, update_param_in_script};
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
