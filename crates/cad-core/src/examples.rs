@@ -123,46 +123,162 @@ part
     },
     ExampleScript {
         id: "enclosure",
-        title: "Shelled Enclosure",
-        description: "Hollowed housing with internal standoffs and color-coded lid",
-        code: r##"// Two-Part Electronics Enclosure
-// Uses shell(), named face selection, and multi-part show()
+        title: "[CAM] Shell Enclosure",
+        description: "3-setup CNC workflow using Tool Library: Box Top Cavity, Box Side USB Cutout & Flipped Lid",
+        code: r##"// [CAM] Shell Enclosure
+// Uses the central Tool Library (tool(1), tool(2), tool(3)) and defines 3 CAM setups:
+//   Setup 1: Box — Top Cavity (stepped adaptive clearing around 4 PCB standoffs)
+//   Setup 2: Box — Side USB Cutout (rotated 90 deg on its side!)
+//   Setup 3: Lid — Underside Mating Lip (flipped 180 deg!)
+// Switch to CAM View to inspect, simulate, and export G-code for each setup!
 
-let w    = 72.0; // [50..120, 2] mm
-let d    = 50.0; // [36..90, 2] mm
-let h    = 24.0; // [14..50, 1] mm
-let wall = 2.5;  // [1.5..5.0, 0.25] mm
+let w      = 72.0; // [56..110, 2] mm
+let d      = 50.0; // [42..80, 2] mm
+let h      = 22.0; // [16..30, 1] mm
+let wall   = 3.0;  // [2.0..5.0, 0.5] mm
+let post_h = 8.0;  // [4..12, 1] mm
+let usb_z  = 11.0; // [7..16, 0.5] mm
 
-// Outer body shelled inward through its top face ("body.end")
+// 1. CAD Assembly: Shelled Base + 4 PCB Standoffs + Side USB Port + Interlocking Lid
 let body = rounded_rect(w, d, 7.0)
     .extrude(h, "body")
     .shell("body.end", wall, "cavity");
 
-// Side USB cutout on the +X wall
-let port_frame = yz().translate(w / 2.0 - wall - 2.0, 0, 10.0);
+let port_frame = yz().translate(w / 2.0 - wall - 2.0, 0, usb_z);
 let usb = rounded_rect(12.0, 6.5, 2.0).extrude(port_frame, wall + 6.0, "usb");
 let body = body - usb;
 
-// 4 internal PCB standoffs
 let bosses = [];
 for sx in [-1, 1] {
     for sy in [-1, 1] {
-        let post = cylinder(3.6, 8.0, "post")
-            .translate(sx * (w / 2.0 - 9.0), sy * (d / 2.0 - 9.0), wall);
+        let post = cylinder(4.0, post_h, "post")
+            .translate(sx * (w / 2.0 - 11.0), sy * (d / 2.0 - 11.0), wall);
         bosses.push(post);
     }
 }
 let base = union_all([body] + bosses);
 
-// Floating lid above the enclosure to show multi-part assembly
+let lip_w = w - 2.0 * wall - 0.6;
+let lip_d = d - 2.0 * wall - 0.6;
+let lip_in_w = lip_w - 6.0;
+let lip_in_d = lip_d - 6.0;
 let lid_plate = rounded_rect(w, d, 7.0).extrude(3.0, "lid");
-let lid_lip   = rounded_rect(w - 2.0 * wall - 0.6, d - 2.0 * wall - 0.6, 4.5)
-    .with_hole(rounded_rect(w - 2.0 * wall - 4.0, d - 2.0 * wall - 4.0, 3.0))
+let lid_lip = rounded_rect(lip_w, lip_d, 3.8)
+    .with_hole(rounded_rect(lip_in_w, lip_in_d, 2.5))
     .extrude(xy().translate(0, 0, -2.5), 2.5, "lip");
-let lid = (lid_plate + lid_lip).translate(0, 0, h + 10.0);
+let lid_local = lid_plate + lid_lip;
 
+// Show exploded 2-part assembly in CAD View
 show_named(base, "enclosure_base", "#4b8ec8");
-show_named(lid,  "enclosure_lid",  "#e08b49");
+show_named(lid_local.translate(0, 0, h + 10.0), "enclosure_lid", "#e08b49");
+
+// 2. Pull reusable tools from the central Tool Library (edit anytime via Top Bar -> Tools)
+let em6 = tool(1); // T1: 6mm Flat (26 mm flute)
+let em4 = tool(2); // T2: 4mm Long Flat (26 mm flute — fits between standoffs & wall)
+let em3 = tool(3); // T3: 3mm Flat (for R2 USB port corners)
+
+// =========================================================================
+// Setup 1: Box — Top Cavity (clears upper cavity, then around 4 standoff islands)
+// =========================================================================
+let s1 = cam_job(base, #{
+    name: "Box — Top Cavity",
+    stock_margin: 4.0,
+    stock_top: 1.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "grbl",
+});
+s1.face(em6, #{ stepdown: 1.0, overlap: 0.35 });
+// Clear upper cavity down to the top of the 4 PCB standoffs
+s1.pocket(em6, rounded_rect(w - 2.0 * wall, d - 2.0 * wall, 4.0), #{
+    name: "Upper Cavity (to Standoffs)",
+    depth: (h - (wall + post_h)) + 1.0,
+    stepdown: 4.0,
+    engagement: 2.0,
+    plunge: "helix",
+});
+// Clear lower cavity around all 4 raised standoff islands down to floor
+s1.pocket(em4, "cavity.inner", #{
+    name: "Lower Cavity (Around Standoffs)",
+    stepdown: 4.0,
+    engagement: 1.4,
+    plunge: "helix",
+});
+s1.profile(em6, "silhouette", #{
+    name: "Outer Box Contour",
+    side: "outside",
+    stepdown: 5.5,
+    stepover: 3.0,
+    lead_in: 2.0,
+    lead_out: 2.0,
+});
+show_cam(s1);
+
+// =========================================================================
+// Setup 2: Box — Side USB Cutout (re-fixtured on its side, +X wall facing +Z)
+// =========================================================================
+let base_usb = base.rotate_y(-90);
+let s2 = cam_job(base_usb, #{
+    name: "Box — Side USB Cutout",
+    stock_margin: 0.0,
+    stock_top: 0.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "grbl",
+});
+// rotate_y(-90) maps old Z -> -X and old Y -> +Y, so USB center is (-usb_z, 0)
+s2.pocket(em3, rounded_rect_at(-usb_z, 0.0, 6.5, 12.0, 2.0), #{
+    name: "USB Port Cutout",
+    depth: wall + 1.0,
+    stepdown: 2.0,
+    plunge: "helix",
+});
+show_cam(s2);
+
+// =========================================================================
+// Setup 3: Lid — Underside Mating Lip (flipped 180 deg, lip facing +Z)
+// =========================================================================
+let lid_cam = lid_local.rotate_x(180);
+let s3 = cam_job(lid_cam, #{
+    name: "Lid — Underside Lip",
+    stock_margin: 4.0,
+    stock_top: 1.0,
+    clearance: 10.0,
+    retract: 2.0,
+    origin: "center",
+    post: "grbl",
+});
+s3.face(em6, #{ stepdown: 1.0, overlap: 0.35 });
+// Pocket inside the mating lip down to the lid plate underside
+s3.pocket(em4, rounded_rect(lip_in_w, lip_in_d, 2.5), #{
+    name: "Inner Lip Recess",
+    depth: 3.5,
+    stepdown: 2.0,
+    engagement: 1.4,
+    plunge: "helix",
+});
+// Step-clear outside the mating lip down to the lid flange shoulder
+s3.profile(em4, rounded_rect(lip_w, lip_d, 3.8), #{
+    name: "Outer Lip Step",
+    side: "outside",
+    depth: 3.5,
+    stepdown: 2.0,
+    stepover: 2.0,
+    lead_in: 1.5,
+    lead_out: 1.5,
+});
+// Cut full outer lid silhouette
+s3.profile(em6, "silhouette", #{
+    name: "Outer Lid Contour",
+    side: "outside",
+    stepdown: 3.5,
+    stepover: 3.0,
+    lead_in: 2.0,
+    lead_out: 2.0,
+});
+show_cam(s3);
 "##,
     },
     ExampleScript {

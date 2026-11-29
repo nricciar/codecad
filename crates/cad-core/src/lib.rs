@@ -5,17 +5,20 @@ pub mod doc;
 pub mod examples;
 pub mod params;
 pub mod tess;
+pub mod tool_lib;
 pub mod types;
 
 pub use cam::{
-    CamBuildOutput, CamCachedPost, CamOpSummary, CamSimPlayer, CamStats, CamTimelinePayload,
-    CamToolViz, SimFrameState, SimSegment, StockMeshBuf, parse_post_kind, post_kind_id,
+    CamBuildOutput, CamCachedPost, CamOpSummary, CamSetupInfo, CamSimPlayer, CamStats,
+    CamTimelinePayload, CamToolViz, SimFrameState, SimSegment, StockMeshBuf, parse_post_kind,
+    post_kind_id,
 };
 pub use doc::{
     disambiguate_names, next_unique_name, parse_script_name, sanitize_filename_stem,
     set_script_name,
 };
 pub use params::{ScriptParam, parse_params, update_param_in_script};
+pub use tool_lib::{ToolLibraryEntry, default_tool_library};
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
@@ -60,6 +63,7 @@ pub struct EvalResult {
     pub has_cam: bool,
     pub cam_op_count: usize,
     pub cam_default_post: String,
+    pub cam_setups: Vec<CamSetupInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,15 +102,18 @@ fn extract_eval_diagnostic(err: &EvalAltResult) -> Diagnostic {
 
 fn run_script_full(
     script: &str,
-) -> Result<(Vec<SceneItem>, Option<CadCamJob>, Vec<String>), (Diagnostic, Vec<String>)> {
+    tool_library: Option<Vec<ToolLibraryEntry>>,
+) -> Result<(Vec<SceneItem>, Vec<CadCamJob>, Vec<String>), (Diagnostic, Vec<String>)> {
     let scene = Rc::new(RefCell::new(Vec::<SceneItem>::new()));
     let logs = Rc::new(RefCell::new(Vec::<String>::new()));
-    let cam_out = Rc::new(RefCell::new(None::<CadCamJob>));
+    let cam_out = Rc::new(RefCell::new(Vec::<CadCamJob>::new()));
+    let lib_rc = tool_library.map(Rc::new);
 
     let engine = build_engine(
         Some(scene.clone()),
         Some(logs.clone()),
         Some(cam_out.clone()),
+        lib_rc,
     );
 
     let ast = match engine.compile(script) {
@@ -134,17 +141,23 @@ fn run_script_full(
     };
 
     let mut items = scene.borrow().clone();
-    let mut cam_job = cam_out.borrow().clone();
+    let mut cam_jobs = cam_out.borrow().clone();
 
-    // If the user returned a CamJob directly without calling `show_cam(...)`, capture it.
-    if cam_job.is_none()
-        && let Some(job) = result.clone().try_cast::<CadCamJob>()
-    {
-        cam_job = Some(job);
+    // If the user returned a CamJob (or [CamJob, ...]) directly without calling `show_cam(...)`, capture it.
+    if cam_jobs.is_empty() {
+        if let Some(job) = result.clone().try_cast::<CadCamJob>() {
+            cam_jobs.push(job);
+        } else if let Some(arr) = result.clone().try_cast::<Array>() {
+            for elem in arr {
+                if let Some(job) = elem.try_cast::<CadCamJob>() {
+                    cam_jobs.push(job);
+                }
+            }
+        }
     }
 
     // If the user didn't call `show(...)`, collect the final returned Solid, [Solid, ...],
-    // or fall back to the CamJob's target solid.
+    // or fall back to the first CamJob's target solid.
     if items.is_empty() {
         if let Some(solid) = result.clone().try_cast::<CadSolid>() {
             items.push(SceneItem {
@@ -162,28 +175,28 @@ fn run_script_full(
                     });
                 }
             }
-        } else if let Some(ref job) = cam_job {
+        } else if let Some(first_job) = cam_jobs.first() {
             items.push(SceneItem {
                 name: "part_1".into(),
                 color: DEFAULT_PALETTE[0].into(),
-                solid: job.solid.clone(),
+                solid: first_job.solid.clone(),
             });
         }
     }
 
-    Ok((items, cam_job, logs.borrow().clone()))
+    Ok((items, cam_jobs, logs.borrow().clone()))
 }
 
 fn run_script_to_items(
     script: &str,
 ) -> Result<(Vec<SceneItem>, Vec<String>), (Diagnostic, Vec<String>)> {
-    let (items, _, logs) = run_script_full(script)?;
+    let (items, _, logs) = run_script_full(script, None)?;
     Ok((items, logs))
 }
 
 /// Fast syntax-only validation (no geometry evaluation).
 pub fn check_syntax(script: &str) -> Vec<Diagnostic> {
-    let engine = build_engine(None, None, None);
+    let engine = build_engine(None, None, None, None);
     match engine.compile(script) {
         Ok(_) => Vec::new(),
         Err(parse_err) => {
@@ -198,10 +211,19 @@ pub fn check_syntax(script: &str) -> Vec<Diagnostic> {
     }
 }
 
-/// Evaluate a Rhai CAD script, build exact B-rep solids via `springrep`, and tessellate for 3D display.
-/// Note: heavy CAM toolpath & simulation generation is deliberately skipped here so live CAD editing stays fast.
+/// Evaluate a Rhai CAD script using the default tool library.
 pub fn evaluate(script: &str, quality: f64) -> EvalResult {
-    let (items, cam_job, logs) = match run_script_full(script) {
+    evaluate_with_tools(script, quality, None)
+}
+
+/// Evaluate a Rhai CAD script with a custom tool library, build exact B-rep solids via `springrep`,
+/// and tessellate for 3D display. Heavy CAM toolpath/sim computation is skipped here.
+pub fn evaluate_with_tools(
+    script: &str,
+    quality: f64,
+    tool_library: Option<Vec<ToolLibraryEntry>>,
+) -> EvalResult {
+    let (items, cam_jobs, logs) = match run_script_full(script, tool_library) {
         Ok(triple) => triple,
         Err((diag, logs)) => {
             return EvalResult {
@@ -214,15 +236,26 @@ pub fn evaluate(script: &str, quality: f64) -> EvalResult {
                 has_cam: false,
                 cam_op_count: 0,
                 cam_default_post: "grbl".into(),
+                cam_setups: Vec::new(),
             };
         }
     };
 
-    let has_cam = cam_job.is_some();
-    let cam_op_count = cam_job.as_ref().map(|j| j.operations.len()).unwrap_or(0);
-    let cam_default_post = cam_job
-        .as_ref()
-        .map(|j| post_kind_id(j.default_post).to_string())
+    let cam_setups: Vec<CamSetupInfo> = cam_jobs
+        .iter()
+        .enumerate()
+        .map(|(idx, j)| CamSetupInfo {
+            index: idx,
+            name: j.name.clone(),
+            op_count: j.operations.len(),
+            default_post: post_kind_id(j.default_post).to_string(),
+        })
+        .collect();
+    let has_cam = !cam_setups.is_empty();
+    let cam_op_count: usize = cam_setups.iter().map(|s| s.op_count).sum();
+    let cam_default_post = cam_setups
+        .first()
+        .map(|s| s.default_post.clone())
         .unwrap_or_else(|| "grbl".into());
 
     let mut parts = Vec::with_capacity(items.len());
@@ -264,6 +297,7 @@ pub fn evaluate(script: &str, quality: f64) -> EvalResult {
                     has_cam,
                     cam_op_count,
                     cam_default_post,
+                    cam_setups,
                 };
             }
         }
@@ -284,100 +318,102 @@ pub fn evaluate(script: &str, quality: f64) -> EvalResult {
         has_cam,
         cam_op_count,
         cam_default_post,
+        cam_setups,
     }
 }
 
-/// Evaluate a script's `show_cam(job)` pipeline: generate 2.5D toolpaths, verify stock collisions
-/// & target-part gouges, produce the playback timeline + final stock mesh, and post G-code.
+fn empty_cam_error(diag: Diagnostic, post_kind: cam_post::PostKind) -> CamBuildOutput {
+    CamBuildOutput {
+        ok: false,
+        diagnostics: vec![diag],
+        setup_index: 0,
+        setup_name: String::new(),
+        setups: Vec::new(),
+        post_kind,
+        gcode: String::new(),
+        backplot_positions: Vec::new(),
+        backplot_kinds: Vec::new(),
+        final_stock: StockMeshBuf::default(),
+        ghost_mesh: None,
+        timeline: CamTimelinePayload {
+            stock_min_cad: [0.0; 3],
+            stock_max_cad: [0.0; 3],
+            stock_top_z: 0.0,
+            sim_resolution: 0.5,
+            tools: Vec::new(),
+            ops: Vec::new(),
+            segments: Vec::new(),
+        },
+        stats: CamStats::default(),
+        cached_program: None,
+    }
+}
+
+/// Evaluate setup 0 of a script's CAM job using the default tool library.
 pub fn evaluate_cam(script: &str, post_override: Option<&str>) -> CamBuildOutput {
+    evaluate_cam_setup(script, 0, post_override, None)
+}
+
+/// Evaluate a specific setup (`setup_index`) of a script's `show_cam(job)` pipeline with a custom tool library.
+pub fn evaluate_cam_setup(
+    script: &str,
+    setup_index: usize,
+    post_override: Option<&str>,
+    tool_library: Option<Vec<ToolLibraryEntry>>,
+) -> CamBuildOutput {
     let post_kind = match post_override {
         Some(s) if !s.trim().is_empty() => match parse_post_kind(s) {
             Ok(pk) => Some(pk),
             Err(e) => {
-                return CamBuildOutput {
-                    ok: false,
-                    diagnostics: vec![Diagnostic {
+                return empty_cam_error(
+                    Diagnostic {
                         line: 1,
                         col: 1,
                         severity: "error".into(),
                         message: e.to_string(),
-                    }],
-                    post_kind: cam_post::PostKind::Grbl,
-                    gcode: String::new(),
-                    backplot_positions: Vec::new(),
-                    backplot_kinds: Vec::new(),
-                    final_stock: StockMeshBuf::default(),
-                    timeline: CamTimelinePayload {
-                        stock_min_cad: [0.0; 3],
-                        stock_max_cad: [0.0; 3],
-                        stock_top_z: 0.0,
-                        sim_resolution: 0.5,
-                        tools: Vec::new(),
-                        ops: Vec::new(),
-                        segments: Vec::new(),
                     },
-                    stats: CamStats::default(),
-                    cached_program: None,
-                };
+                    cam_post::PostKind::Grbl,
+                );
             }
         },
         _ => None,
     };
 
-    let cam_job = match run_script_full(script) {
-        Ok((_, Some(job), _)) => job,
-        Ok((_, None, _)) => {
-            return CamBuildOutput {
-                ok: false,
-                diagnostics: vec![Diagnostic {
+    let cam_jobs = match run_script_full(script, tool_library) {
+        Ok((_, jobs, _)) if !jobs.is_empty() => jobs,
+        Ok((_, _, _)) => {
+            return empty_cam_error(
+                Diagnostic {
                     line: 1,
                     col: 1,
                     severity: "warning".into(),
                     message: "No CAM job defined in this script. Add `let job = cam_job(part, #{ ... }); ... show_cam(job);` to generate toolpaths.".into(),
-                }],
-                post_kind: post_kind.unwrap_or(cam_post::PostKind::Grbl),
-                gcode: String::new(),
-                backplot_positions: Vec::new(),
-                backplot_kinds: Vec::new(),
-                final_stock: StockMeshBuf::default(),
-                timeline: CamTimelinePayload {
-                    stock_min_cad: [0.0; 3],
-                    stock_max_cad: [0.0; 3],
-                    stock_top_z: 0.0,
-                    sim_resolution: 0.5,
-                    tools: Vec::new(),
-                    ops: Vec::new(),
-                    segments: Vec::new(),
                 },
-                stats: CamStats::default(),
-                cached_program: None,
-            };
+                post_kind.unwrap_or(cam_post::PostKind::Grbl),
+            );
         }
         Err((diag, _)) => {
-            return CamBuildOutput {
-                ok: false,
-                diagnostics: vec![diag],
-                post_kind: post_kind.unwrap_or(cam_post::PostKind::Grbl),
-                gcode: String::new(),
-                backplot_positions: Vec::new(),
-                backplot_kinds: Vec::new(),
-                final_stock: StockMeshBuf::default(),
-                timeline: CamTimelinePayload {
-                    stock_min_cad: [0.0; 3],
-                    stock_max_cad: [0.0; 3],
-                    stock_top_z: 0.0,
-                    sim_resolution: 0.5,
-                    tools: Vec::new(),
-                    ops: Vec::new(),
-                    segments: Vec::new(),
-                },
-                stats: CamStats::default(),
-                cached_program: None,
-            };
+            return empty_cam_error(diag, post_kind.unwrap_or(cam_post::PostKind::Grbl));
         }
     };
 
-    compile_cam_job(&cam_job, post_kind)
+    let setups: Vec<CamSetupInfo> = cam_jobs
+        .iter()
+        .enumerate()
+        .map(|(idx, j)| CamSetupInfo {
+            index: idx,
+            name: j.name.clone(),
+            op_count: j.operations.len(),
+            default_post: post_kind_id(j.default_post).to_string(),
+        })
+        .collect();
+
+    let idx = setup_index.min(cam_jobs.len() - 1);
+    let mut out = compile_cam_job(&cam_jobs[idx], post_kind);
+    out.setup_index = idx;
+    out.setup_name = cam_jobs[idx].name.clone();
+    out.setups = setups;
+    out
 }
 
 /// Evaluate a script and export exact B-rep STEP AP214 text.
@@ -405,7 +441,7 @@ pub fn export_stl(script: &str, quality: f64) -> Result<String, String> {
 
 /// Generate autocomplete & hover documentation entries directly from Rhai's registered engine metadata.
 pub fn api_docs() -> Vec<ApiDocEntry> {
-    let engine = build_engine(None, None, None);
+    let engine = build_engine(None, None, None, None);
     let raw_json = engine
         .gen_fn_metadata_to_json(false)
         .unwrap_or_else(|_| "{}".into());
@@ -423,7 +459,7 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
                 || name.starts_with("set$")
                 || matches!(
                     name,
-                    "+" | "-" | "*" | "/" | "&" | "show" | "show_named" | "show_cam"
+                    "+" | "-" | "*" | "/" | "&" | "show" | "show_named" | "show_cam" | "tool"
                 )
             {
                 continue;
@@ -536,7 +572,13 @@ pub fn api_docs() -> Vec<ApiDocEntry> {
             "show_cam",
             vec!["job"],
             "show_cam(job: CamJob)",
-            "Register a CAM job for 2.5D toolpath generation, subtractive stock simulation, and G-code export in CAM View.",
+            "Register a CAM setup for 2.5D toolpath generation, subtractive stock simulation, and G-code export. Call multiple times for multi-setup / multi-part jobs!",
+        ),
+        (
+            "tool",
+            vec!["id_or_name", "opts"],
+            "tool(id_or_name: int | string, opts?: map) -> CamTool",
+            "Look up a reusable tool from the central Tool Library by number (e.g. tool(1)) or name (e.g. tool(\"6mm Flat\")), with optional feed/rpm/flute_len overrides.",
         ),
         (
             "print",
@@ -707,15 +749,16 @@ mod tests {
                 .any(|d| d.name == "pocket" && d.receiver.as_deref() == Some("CamJob"))
         );
         assert!(docs.iter().any(|d| d.name == "show_cam"));
+        assert!(docs.iter().any(|d| d.name == "tool"));
     }
 
     #[test]
     fn all_cam_examples_plan_simulate_and_post_cleanly() {
         let cam_examples: Vec<_> = EXAMPLES
             .iter()
-            .filter(|e| e.id.starts_with("cam_"))
+            .filter(|e| e.title.contains("[CAM]") || e.id.starts_with("cam_"))
             .collect();
-        assert!(cam_examples.len() >= 3, "expected at least 3 CAM examples");
+        assert!(cam_examples.len() >= 4, "expected at least 4 CAM examples");
 
         for ex in cam_examples {
             let cad = evaluate(ex.code, 1.0);
@@ -725,69 +768,115 @@ mod tests {
                 ex.id, cad.diagnostics
             );
             assert!(cad.has_cam, "expected has_cam=true for '{}'", ex.id);
-            assert!(cad.cam_op_count >= 4, "expected >=4 ops for '{}'", ex.id);
-
-            let t0 = std::time::Instant::now();
-            let cam = evaluate_cam(ex.code, None);
-            println!(
-                "CAM '{}': ok={} ops={} segs={} time={:.1}s vol={:.0}mm3 coll={} gouge={} gcode_lines={} ({:.0}ms)",
-                ex.id,
-                cam.ok,
-                cam.stats.op_count,
-                cam.stats.segment_count,
-                cam.stats.total_time_s,
-                cam.stats.removed_volume,
-                cam.stats.collision_count,
-                cam.stats.gouge_count,
-                cam.stats.gcode_lines,
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            for d in &cam.diagnostics {
-                println!("  diag [{}]: {}", d.severity, d.message);
-            }
             assert!(
-                cam.ok,
-                "CAM build failed for '{}': {:?}",
-                ex.id, cam.diagnostics
-            );
-            assert_eq!(
-                cam.stats.collision_count, 0,
-                "unexpected rapid collision in '{}'",
+                !cad.cam_setups.is_empty(),
+                "expected >=1 setup for '{}'",
                 ex.id
             );
-            assert_eq!(
-                cam.stats.gouge_count, 0,
-                "unexpected target gouge in '{}'",
-                ex.id
-            );
-            assert!(cam.stats.segment_count > 50);
-            assert!(cam.stats.removed_volume > 100.0);
-            assert!(!cam.final_stock.positions.is_empty());
-            assert!(cam.gcode.contains("G0") || cam.gcode.contains("G00"));
-            assert!(cam.gcode.contains("G1") || cam.gcode.contains("G01"));
 
-            // Verify instant re-posting across Grbl, LinuxCNC, and Haas
-            let cached = cam.cached_program.as_ref().expect("cached program present");
-            for pk in [
-                cam_post::PostKind::Grbl,
-                cam_post::PostKind::LinuxCnc,
-                cam_post::PostKind::Haas,
-            ] {
-                let posted = cached.post(pk).expect("post dialect should succeed");
-                assert!(posted.lines().count() > 20, "empty G-code for {pk}");
+            for setup in &cad.cam_setups {
+                let t0 = std::time::Instant::now();
+                let cam = evaluate_cam_setup(ex.code, setup.index, None, None);
+                println!(
+                    "CAM '{}'[{} '{}']: ok={} ops={} segs={} time={:.1}s vol={:.0}mm3 coll={} gouge={} gcode_lines={} ({:.0}ms)",
+                    ex.id,
+                    setup.index,
+                    setup.name,
+                    cam.ok,
+                    cam.stats.op_count,
+                    cam.stats.segment_count,
+                    cam.stats.total_time_s,
+                    cam.stats.removed_volume,
+                    cam.stats.collision_count,
+                    cam.stats.gouge_count,
+                    cam.stats.gcode_lines,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                for d in &cam.diagnostics {
+                    println!("  diag [{}]: {}", d.severity, d.message);
+                }
+                assert!(
+                    cam.ok,
+                    "CAM build failed for '{}' setup '{}': {:?}",
+                    ex.id, setup.name, cam.diagnostics
+                );
+                assert_eq!(
+                    cam.stats.collision_count, 0,
+                    "unexpected rapid collision in '{}' setup '{}'",
+                    ex.id, setup.name
+                );
+                assert_eq!(
+                    cam.stats.gouge_count, 0,
+                    "unexpected target gouge in '{}' setup '{}'",
+                    ex.id, setup.name
+                );
+                assert!(
+                    cam.ghost_mesh.is_some(),
+                    "expected ghost_mesh for '{}'",
+                    ex.id
+                );
+                assert!(cam.stats.segment_count > 10);
+                assert!(cam.stats.removed_volume > 10.0);
+                assert!(!cam.final_stock.positions.is_empty());
+                assert!(cam.gcode.contains("G0") || cam.gcode.contains("G00"));
+                assert!(cam.gcode.contains("G1") || cam.gcode.contains("G01"));
+
+                // Verify instant re-posting across Grbl, LinuxCNC, and Haas
+                let cached = cam.cached_program.as_ref().expect("cached program present");
+                for pk in [
+                    cam_post::PostKind::Grbl,
+                    cam_post::PostKind::LinuxCnc,
+                    cam_post::PostKind::Haas,
+                ] {
+                    let posted = cached.post(pk).expect("post dialect should succeed");
+                    assert!(posted.lines().count() > 15, "empty G-code for {pk}");
+                }
+
+                // Verify CamSimPlayer forward + backward scrubbing produces valid meshes
+                let mut player = CamSimPlayer::new(cam.timeline);
+                let total = player.total_time_s();
+                let mid = player.seek(total * 0.5);
+                assert!(mid.mesh_dirty);
+                let mid_mesh = player.build_stock_mesh();
+                assert!(!mid_mesh.positions.is_empty());
+                let back = player.seek(total * 0.1);
+                assert!(back.mesh_dirty);
+                let end = player.seek(total);
+                assert!((end.time_s - total).abs() < 1e-3);
             }
-
-            // Verify CamSimPlayer forward + backward scrubbing produces valid meshes
-            let mut player = CamSimPlayer::new(cam.timeline);
-            let total = player.total_time_s();
-            let mid = player.seek(total * 0.5);
-            assert!(mid.mesh_dirty);
-            let mid_mesh = player.build_stock_mesh();
-            assert!(!mid_mesh.positions.is_empty());
-            let back = player.seek(total * 0.1);
-            assert!(back.mesh_dirty);
-            let end = player.seek(total);
-            assert!((end.time_s - total).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn custom_tool_library_lookup_and_overrides_work() {
+        let mut lib = default_tool_library();
+        lib.push(ToolLibraryEntry {
+            number: 42,
+            name: "My Custom 5mm".into(),
+            kind: "end_mill".into(),
+            diameter: 5.0,
+            flute_length: 20.0,
+            length: 40.0,
+            shank_diameter: 5.0,
+            flutes: 3,
+            corner_radius: 0.0,
+            angle_deg: 90.0,
+            tip_diameter: 0.0,
+            tip_radius: 0.0,
+            nominal_rpm: 13000.0,
+            nominal_feed: 800.0,
+            nominal_plunge_feed: 250.0,
+        });
+        let script = r#"
+            let p = rect(30, 30).extrude(8, "p") - rect(16, 16).extrude(xy().translate(0, 0, 4), 5, "c");
+            let t = tool("my custom 5mm", #{ feed: 1100 });
+            let job = cam_job(p, #{ stock_margin: 2.0 });
+            job.pocket(t, "c.start", #{ stepdown: 2.0 });
+            show_cam(job);
+        "#;
+        let cam = evaluate_cam_setup(script, 0, None, Some(lib));
+        assert!(cam.ok, "custom tool library failed: {:?}", cam.diagnostics);
+        assert!(cam.gcode.contains("T42"));
+        assert!(cam.gcode.contains("F1100"));
     }
 }

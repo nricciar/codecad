@@ -20,6 +20,7 @@ use springrep::{
 
 use crate::{
     cam::{CadCamJob, CadCamTool},
+    tool_lib::{ToolLibraryEntry, default_tool_library, lookup_tool},
     types::{
         CadFrame, CadLeg, CadProfile, CadSection, CadSketch, CadSolid, CadVec2, CadVec3,
         RhaiResult, SceneItem, cad_err, to_f64, to_face_pairs, to_string_list, to_usize, to_vec2,
@@ -260,6 +261,72 @@ mod profile_mod {
             NamedSegment::arc(Vec2::new(-hw + r, hh - r), r, PI * 0.5, PI * 0.5, "tl"),
             NamedSegment::line(Vec2::new(-hw, hh - r), Vec2::new(-hw, -hh + r), "left"),
             NamedSegment::arc(Vec2::new(-hw + r, -hh + r), r, PI, PI * 0.5, "bl"),
+        ];
+        Ok(CadProfile(Arc::new(Profile::outline(segs))))
+    }
+
+    /// Create a rounded rectangle profile centered at `(cx, cy)` with corner fillet `radius`.
+    #[rhai_fn(return_raw)]
+    pub fn rounded_rect_at(
+        cx: Dynamic,
+        cy: Dynamic,
+        width: Dynamic,
+        height: Dynamic,
+        radius: Dynamic,
+    ) -> RhaiResult<CadProfile> {
+        let (x, y) = (to_f64(cx)?, to_f64(cy)?);
+        let (w, h, r) = (to_f64(width)?, to_f64(height)?, to_f64(radius)?);
+        if w <= 0.0 || h <= 0.0 {
+            return Err(cad_err("rounded_rect_at width and height must be positive"));
+        }
+        if r <= 0.0 {
+            return Ok(CadProfile(Arc::new(Profile::rect(Vec2::new(x, y), w, h))));
+        }
+        let max_r = (w.min(h) * 0.5) - 1e-4;
+        if r >= max_r {
+            return Err(cad_err(format!(
+                "rounded_rect_at radius ({r}) must be less than half the smaller dimension ({max_r:.3})"
+            )));
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let segs = vec![
+            NamedSegment::line(
+                Vec2::new(x - hw + r, y - hh),
+                Vec2::new(x + hw - r, y - hh),
+                "bottom",
+            ),
+            NamedSegment::arc(
+                Vec2::new(x + hw - r, y - hh + r),
+                r,
+                -PI * 0.5,
+                PI * 0.5,
+                "br",
+            ),
+            NamedSegment::line(
+                Vec2::new(x + hw, y - hh + r),
+                Vec2::new(x + hw, y + hh - r),
+                "right",
+            ),
+            NamedSegment::arc(Vec2::new(x + hw - r, y + hh - r), r, 0.0, PI * 0.5, "tr"),
+            NamedSegment::line(
+                Vec2::new(x + hw - r, y + hh),
+                Vec2::new(x - hw + r, y + hh),
+                "top",
+            ),
+            NamedSegment::arc(
+                Vec2::new(x - hw + r, y + hh - r),
+                r,
+                PI * 0.5,
+                PI * 0.5,
+                "tl",
+            ),
+            NamedSegment::line(
+                Vec2::new(x - hw, y + hh - r),
+                Vec2::new(x - hw, y - hh + r),
+                "left",
+            ),
+            NamedSegment::arc(Vec2::new(x - hw + r, y - hh + r), r, PI, PI * 0.5, "bl"),
         ];
         Ok(CadProfile(Arc::new(Profile::outline(segs))))
     }
@@ -1509,7 +1576,8 @@ pub const DEFAULT_PALETTE: &[&str] = &[
 pub fn build_engine(
     scene: Option<Rc<RefCell<Vec<SceneItem>>>>,
     logs: Option<Rc<RefCell<Vec<String>>>>,
-    cam_out: Option<Rc<RefCell<Option<CadCamJob>>>>,
+    cam_out: Option<Rc<RefCell<Vec<CadCamJob>>>>,
+    tool_library: Option<Rc<Vec<ToolLibraryEntry>>>,
 ) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(500_000);
@@ -1536,7 +1604,11 @@ pub fn build_engine(
     engine.register_global_module(exported_module!(query_mod).into());
     engine.register_global_module(exported_module!(cam_mod).into());
 
-    // Register scene-collection helpers `show(...)` & `show_cam(...)`!
+    let lib = tool_library.unwrap_or_else(|| Rc::new(default_tool_library()));
+    let lib_1 = lib.clone();
+    let lib_2 = lib;
+
+    // Register scene-collection helpers `show(...)`, `show_cam(...)`, and Tool Library lookup `tool(...)`
     let scene_for_1 = scene.clone();
     engine
         .register_fn("show", move |solid: CadSolid| {
@@ -1578,10 +1650,21 @@ pub fn build_engine(
             }
         })
         .register_fn("show_cam", move |job: CadCamJob| {
-            if let Some(ref slot) = cam_out {
-                *slot.borrow_mut() = Some(job);
+            if let Some(ref list) = cam_out {
+                list.borrow_mut().push(job);
             }
-        });
+        })
+        .register_fn("tool", move |key: Dynamic| -> RhaiResult<CadCamTool> {
+            let entry = lookup_tool(&lib_1, &key)?;
+            entry.to_cam_tool(None)
+        })
+        .register_fn(
+            "tool",
+            move |key: Dynamic, opts: Map| -> RhaiResult<CadCamTool> {
+                let entry = lookup_tool(&lib_2, &key)?;
+                entry.to_cam_tool(Some(&opts))
+            },
+        );
 
     if let Some(log_sink) = logs {
         engine.on_print(move |text| {

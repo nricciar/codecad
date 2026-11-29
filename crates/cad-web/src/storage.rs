@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use cad_core::parse_script_name;
+use cad_core::{ToolLibraryEntry, default_tool_library, parse_script_name};
 use serde::{Deserialize, Serialize};
 
 const DOCS_KEY: &str = "codecad.user_docs.v1";
 const ACTIVE_KEY: &str = "codecad.active_slot.v1";
+const TOOLS_KEY: &str = "codecad.tool_library.v1";
 
 static DOC_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -65,5 +66,26 @@ pub fn load_active_slot() -> Option<String> {
 pub fn save_active_slot(slot_id: &str) {
     if let Some(st) = storage() {
         let _ = st.set_item(ACTIVE_KEY, slot_id);
+    }
+}
+
+pub fn load_tool_library() -> Vec<ToolLibraryEntry> {
+    let Some(st) = storage() else {
+        return default_tool_library();
+    };
+    let Ok(Some(raw)) = st.get_item(TOOLS_KEY) else {
+        return default_tool_library();
+    };
+    serde_json::from_str::<Vec<ToolLibraryEntry>>(&raw)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_tool_library)
+}
+
+pub fn save_tool_library(tools: &[ToolLibraryEntry]) {
+    if let Some(st) = storage()
+        && let Ok(json) = serde_json::to_string(tools)
+    {
+        let _ = st.set_item(TOOLS_KEY, &json);
     }
 }

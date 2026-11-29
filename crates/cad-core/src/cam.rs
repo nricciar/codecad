@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use cam_cldata::{ArcDir, MoveKind, Point3, Program, SpindleDir, Step};
 use cam_geo::{Arc, Contour, Point};
@@ -20,7 +20,10 @@ use crate::{
         extract_cylindrical_holes, extract_planar_region, extract_silhouette, profile_to_polygon,
         rasterize_target_heightfield,
     },
-    types::{CadProfile, CadSolid, RhaiResult, cad_err, to_f64, to_string_list, to_vec2},
+    tess::{PartMesh, tessellate_item},
+    types::{
+        CadProfile, CadSolid, RhaiResult, SceneItem, cad_err, to_f64, to_string_list, to_vec2,
+    },
 };
 
 // =========================================================================
@@ -1327,6 +1330,14 @@ pub struct CamStats {
     pub gcode_lines: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamSetupInfo {
+    pub index: usize,
+    pub name: String,
+    pub op_count: usize,
+    pub default_post: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CamTimelinePayload {
     pub stock_min_cad: [f64; 3],
@@ -1342,11 +1353,16 @@ pub struct CamTimelinePayload {
 pub struct CamBuildOutput {
     pub ok: bool,
     pub diagnostics: Vec<Diagnostic>,
+    pub setup_index: usize,
+    pub setup_name: String,
+    pub setups: Vec<CamSetupInfo>,
     pub post_kind: PostKind,
     pub gcode: String,
     pub backplot_positions: Vec<f32>,
     pub backplot_kinds: Vec<u8>,
     pub final_stock: StockMeshBuf,
+    /// Tessellated `job.solid` in this setup's exact fixtured orientation for the CAM Ghost overlay.
+    pub ghost_mesh: Option<PartMesh>,
     pub timeline: CamTimelinePayload,
     pub stats: CamStats,
     /// Cached CL-data & machine for instant re-posting when user switches post dialect.
@@ -1722,6 +1738,16 @@ pub fn compile_cam_job(job: &CadCamJob, post_override: Option<PostKind>) -> CamB
     let final_mesh = sim_res.field.to_solid_mesh(stock_min_cam[2]);
     let final_stock = StockMeshBuf::from_surface_mesh(final_mesh, job.stock_top_z as f32);
 
+    // Tessellate this setup's own fixtured `job.solid` so the Ghost overlay always matches
+    // the active setup even for rotated or separate-part multi-setup jobs!
+    let ghost_item = SceneItem {
+        name: job.name.clone(),
+        color: "#5b9bd5".into(),
+        solid: job.solid.clone(),
+    };
+    let mut ignored_faces = BTreeSet::new();
+    let ghost_mesh = tessellate_item(&ghost_item, 1.0, &mut ignored_faces).ok();
+
     let machine = default_machine(stock_min_cam, stock_max_cam, tool_change_z);
     let program_wcs = program.translated([-job.origin_xy[0], -job.origin_xy[1], 0.0]);
     let cached = CamCachedPost {
@@ -1792,11 +1818,15 @@ pub fn compile_cam_job(job: &CadCamJob, post_override: Option<PostKind>) -> CamB
     CamBuildOutput {
         ok: !has_errors,
         diagnostics,
+        setup_index: 0,
+        setup_name: job.name.clone(),
+        setups: Vec::new(),
         post_kind,
         gcode,
         backplot_positions,
         backplot_kinds,
         final_stock,
+        ghost_mesh,
         timeline,
         stats,
         cached_program: Some(cached),

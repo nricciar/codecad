@@ -198,22 +198,17 @@ pub fn extract_planar_region(
 
     let mut target_z: Option<f64> = None;
     let mut raw_polys: Vec<Polygon> = Vec::new();
+    let mut non_horiz_seen = 0usize;
 
     for fid in face_ids {
         let face = brep.face(fid);
         let Surface::Plane(plane) = &face.surface else {
-            return Err(format!(
-                "face '{}' is a {}, expected a horizontal planar face",
-                face_names.join(", "),
-                face.surface.kind()
-            ));
+            non_horiz_seen += 1;
+            continue;
         };
         if plane.frame.z.z.abs() < 0.999 {
-            return Err(format!(
-                "face '{}' is not horizontal (normal Z = {:.3})",
-                face_names.join(", "),
-                plane.frame.z.z
-            ));
+            non_horiz_seen += 1;
+            continue;
         }
 
         let z = plane.frame.origin.z;
@@ -246,7 +241,10 @@ pub fn extract_planar_region(
     }
 
     let Some(z_cad) = target_z else {
-        return Err("no horizontal planar faces matched".into());
+        return Err(format!(
+            "no horizontal planar face found for '{}' ({non_horiz_seen} non-horizontal/curved face(s) skipped)",
+            face_names.join(", ")
+        ));
     };
     if raw_polys.is_empty() {
         return Err("matched planar faces had no boundary loops".into());

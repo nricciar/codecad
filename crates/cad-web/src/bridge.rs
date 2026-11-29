@@ -18,11 +18,14 @@ extern "C" {
         on_repost_done: &Closure<dyn FnMut(bool, String, String, String)>,
     );
 
+    #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = setToolLibraryJson)]
+    pub fn set_tool_library_json(json: &str);
+
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestEval)]
     pub fn request_eval(script: &str, quality: f64, auto_fit: bool);
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestBuildCam)]
-    pub fn request_build_cam(script: &str, post: &str);
+    pub fn request_build_cam(script: &str, setup_index: usize, post: &str);
 
     #[wasm_bindgen(js_namespace = ["window", "CodeCadBridge"], js_name = requestRepostCam)]
     pub fn request_repost_cam(post: &str);

@@ -29,6 +29,7 @@ let pendingCam = null;
 let camInFlight = false;
 let pendingExports = [];
 let nextJobId = 1;
+let currentToolsJson = "";
 
 let workerCallbacks = {
   onBusyChange: null,
@@ -89,10 +90,15 @@ function spawnWorker() {
       }
 
       if (workerCallbacks.onEvalDone) {
+        let parsedSetups = [];
+        try {
+          parsedSetups = JSON.parse(msg.camSetupsJson || "[]");
+        } catch {}
         const camMetaJson = JSON.stringify({
           has_cam: !!msg.hasCam,
           cam_op_count: msg.camOpCount || 0,
           cam_default_post: msg.camDefaultPost || "grbl",
+          cam_setups: parsedSetups,
         });
         workerCallbacks.onEvalDone(
           !!msg.ok,
@@ -117,15 +123,26 @@ function spawnWorker() {
       camInFlight = false;
 
       if (vpState) {
+        vpState.setCamGhostMesh(msg.ghostMesh || null);
         vpState.setCamBackplot(msg.backplotPositions, msg.backplotKinds);
-        vpState.updateCamStockMesh(msg.stockPositions, msg.stockNormals, msg.stockIndices);
+        vpState.updateCamStockMesh(msg.stockPositions, msg.stockNormals, msg.stockIndices, true);
       }
 
       if (workerCallbacks.onCamDone) {
+        let parsedSetups = [];
+        try {
+          parsedSetups = JSON.parse(msg.setupsJson || "[]");
+        } catch {}
+        const metaJson = JSON.stringify({
+          post_kind: msg.postKind || "grbl",
+          setup_index: msg.setupIndex || 0,
+          setup_name: msg.setupName || "",
+          setups: parsedSetups,
+        });
         workerCallbacks.onCamDone(
           !!msg.ok,
           msg.buildMs || 0,
-          msg.postKind || "grbl",
+          metaJson,
           msg.gcode || "",
           msg.diagnosticsJson || "[]",
           msg.statsJson || "{}",
@@ -196,6 +213,7 @@ function flushWorkerQueue() {
       script: job.script,
       quality: job.quality,
       autoFit: job.autoFit,
+      toolsJson: currentToolsJson,
     });
   }
 
@@ -208,9 +226,15 @@ function flushWorkerQueue() {
       kind: "build_cam",
       id: nextJobId++,
       script: job.script,
+      setupIndex: job.setupIndex || 0,
       post: job.post || "",
+      toolsJson: currentToolsJson,
     });
   }
+}
+
+function setToolLibraryJson(json) {
+  currentToolsJson = json || "";
 }
 
 function initWorker(onBusyChange, onEvalDone, onExportDone) {
@@ -231,8 +255,8 @@ function setCamCallbacks(onCamBusyChange, onCamDone, onRepostDone) {
   };
 }
 
-function requestBuildCam(script, post) {
-  pendingCam = { script, post: post || "" };
+function requestBuildCam(script, setupIndex, post) {
+  pendingCam = { script, setupIndex: setupIndex || 0, post: post || "" };
   if (workerCallbacks.onCamBusyChange) workerCallbacks.onCamBusyChange(true);
   flushWorkerQueue();
 }
@@ -1045,9 +1069,10 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   };
   let hasFramedOnce = false;
   let currentBounds = new THREE.Box3();
+  let camBounds = new THREE.Box3();
 
   // =========================================================================
-  // CAM Simulation Scene Group (live carved stock + backplot + 3D cutter)
+  // CAM Simulation Scene Group (live carved stock + per-setup ghost + backplot + 3D cutter)
   // =========================================================================
   const camGroup = new THREE.Group();
   camGroup.visible = false;
@@ -1062,6 +1087,9 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     polygonOffsetUnits: 1.0,
   });
   let camStockMesh = null;
+
+  const camGhostGroup = new THREE.Group();
+  camGroup.add(camGhostGroup);
 
   const camBackplotGroup = new THREE.Group();
   camGroup.add(camBackplotGroup);
@@ -1103,6 +1131,60 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       camGroup.remove(camStockMesh);
       camStockMesh = null;
     }
+    camBounds = new THREE.Box3();
+  }
+
+  function clearCamGhost() {
+    for (const obj of [...camGhostGroup.children]) {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) obj.material.dispose();
+      camGhostGroup.remove(obj);
+    }
+  }
+
+  function setCamGhostMesh(part) {
+    clearCamGhost();
+    if (!part || !part.positions || part.positions.length === 0) {
+      requestRender();
+      return;
+    }
+    const posArr =
+      part.positions instanceof Float32Array ? part.positions : new Float32Array(part.positions);
+    const nrmArr =
+      part.normals instanceof Float32Array ? part.normals : new Float32Array(part.normals);
+    const idxArr =
+      part.indices instanceof Uint32Array ? part.indices : new Uint32Array(part.indices);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+    geo.setAttribute("normal", new THREE.BufferAttribute(nrmArr, 3));
+    geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+    geo.computeBoundingBox();
+
+    const ghostMat = makeXrayMaterial(new THREE.Color(part.color || "#5b9bd5"));
+    const mesh = new THREE.Mesh(geo, ghostMat);
+    mesh.renderOrder = 2;
+    camGhostGroup.add(mesh);
+
+    if (part.edge_positions && part.edge_positions.length > 0) {
+      const edgeArr =
+        part.edge_positions instanceof Float32Array
+          ? part.edge_positions
+          : new Float32Array(part.edge_positions);
+      const edgeGeo = new THREE.BufferGeometry();
+      edgeGeo.setAttribute("position", new THREE.BufferAttribute(edgeArr, 3));
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: 0x1e293b,
+        transparent: true,
+        opacity: 0.72,
+      });
+      const edges = new THREE.LineSegments(edgeGeo, edgeMat);
+      edges.renderOrder = 2;
+      camGhostGroup.add(edges);
+    }
+
+    camGhostGroup.visible = camOpts.showGhost;
+    applyOptions();
   }
 
   function clearCamBackplot() {
@@ -1178,7 +1260,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     camCutterGroup.add(new THREE.Mesh(holderGeo, camCutterHolderMat));
   }
 
-  function updateCamStockMesh(positions, normals, indices) {
+  function updateCamStockMesh(positions, normals, indices, shouldFit = false) {
     if (!positions || positions.length === 0 || !indices || indices.length === 0) {
       clearCamStock();
       requestRender();
@@ -1192,7 +1274,12 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
     geo.setAttribute("normal", new THREE.BufferAttribute(nrmArr, 3));
     geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+    geo.computeBoundingBox();
     geo.computeBoundingSphere();
+
+    if (geo.boundingBox) {
+      camBounds = geo.boundingBox.clone();
+    }
 
     if (!camStockMesh) {
       camStockMesh = new THREE.Mesh(geo, camStockMat);
@@ -1204,7 +1291,11 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       camStockMesh.geometry = geo;
       oldGeo.dispose();
     }
-    requestRender();
+    if (shouldFit && viewMode === "cam" && !camBounds.isEmpty()) {
+      fitCamera();
+    } else {
+      requestRender();
+    }
   }
 
   function setCamBackplot(positions, kinds) {
@@ -1409,9 +1500,10 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   resizeObserver.observe(container);
 
   function fitCamera(viewDir = null) {
-    if (currentBounds.isEmpty()) return;
-    const center = currentBounds.getCenter(new THREE.Vector3());
-    const size = currentBounds.getSize(new THREE.Vector3());
+    const activeBounds = viewMode === "cam" && !camBounds.isEmpty() ? camBounds : currentBounds;
+    if (activeBounds.isEmpty()) return;
+    const center = activeBounds.getCenter(new THREE.Vector3());
+    const size = activeBounds.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 10);
     const dist = maxDim * 1.85;
     const dir = viewDir
@@ -1509,24 +1601,30 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       grid.visible = camOpts.showGrid;
       axes.visible = camOpts.showGrid;
 
-      // In CAM View, show the original CAD solid as a translucent Fresnel ghost overlay
-      modelGroup.visible = camOpts.showGhost;
-      edgeGroup.visible = camOpts.showGhost;
+      const hasDedicatedGhost = camGhostGroup.children.length > 0;
+      const hasCamScene = hasDedicatedGhost || !!camStockMesh;
+      camGhostGroup.visible = camOpts.showGhost && hasDedicatedGhost;
+
+      // Never overlay the raw CAD assembly on top of a built CAM setup!
+      modelGroup.visible = camOpts.showGhost && !hasCamScene;
+      edgeGroup.visible = camOpts.showGhost && !hasCamScene;
       capGroup.visible = false;
       clipGuideGroup.visible = false;
 
-      for (const mesh of modelGroup.children) {
-        const ud = mesh.userData;
-        if (!ud || !ud.xrayMat) continue;
-        ud.xrayMat.wireframe = false;
-        ud.xrayMat.uniforms.uClipEnabled.value = 0.0;
-        mesh.material = ud.xrayMat;
-        mesh.renderOrder = 2;
-      }
-      for (const line of edgeGroup.children) {
-        if (line.material) {
-          line.material.clippingPlanes = [];
-          line.material.needsUpdate = true;
+      if (!hasDedicatedGhost) {
+        for (const mesh of modelGroup.children) {
+          const ud = mesh.userData;
+          if (!ud || !ud.xrayMat) continue;
+          ud.xrayMat.wireframe = false;
+          ud.xrayMat.uniforms.uClipEnabled.value = 0.0;
+          mesh.material = ud.xrayMat;
+          mesh.renderOrder = 2;
+        }
+        for (const line of edgeGroup.children) {
+          if (line.material) {
+            line.material.clippingPlanes = [];
+            line.material.needsUpdate = true;
+          }
         }
       }
       requestRender();
@@ -1729,11 +1827,13 @@ function mountViewport(container, onFaceHover, onFaceClick) {
 
   vpState = {
     updateParts,
+    setCamGhostMesh,
     setCamBackplot,
     updateCamStockMesh,
     setCamCutterState,
     clearCamScene() {
       clearCamStock();
+      clearCamGhost();
       clearCamBackplot();
       clearCamCutter();
       requestRender();
@@ -1749,6 +1849,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     clearScene() {
       clearMeshes();
       clearCamStock();
+      clearCamGhost();
       clearCamBackplot();
       clearCamCutter();
       currentBounds = new THREE.Box3();
@@ -1787,6 +1888,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       clearMeshes();
       clearCamStock();
+      clearCamGhost();
       clearCamBackplot();
       clearCamCutter();
       camStockMat.dispose();
@@ -1810,6 +1912,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
 window.CodeCadBridge = {
   initWorker,
   setCamCallbacks,
+  setToolLibraryJson,
   requestEval,
   requestBuildCam,
   requestRepostCam,

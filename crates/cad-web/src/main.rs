@@ -4,15 +4,16 @@ mod storage;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use cad_core::{
-    ApiDocEntry, CamSimPlayer, CamStats, CamTimelinePayload, Diagnostic, ModelStats, SimFrameState,
-    api_docs, check_syntax, disambiguate_names, examples::EXAMPLES, next_unique_name, parse_params,
-    parse_script_name, sanitize_filename_stem, set_script_name, update_param_in_script,
+    ApiDocEntry, CamSetupInfo, CamSimPlayer, CamStats, CamTimelinePayload, Diagnostic, ModelStats,
+    SimFrameState, ToolLibraryEntry, api_docs, check_syntax, default_tool_library,
+    disambiguate_names, examples::EXAMPLES, next_unique_name, parse_params, parse_script_name,
+    sanitize_filename_stem, set_script_name, update_param_in_script,
 };
 use gloo_timers::callback::{Interval, Timeout};
 use js_sys::{Float32Array, Uint32Array};
 use storage::{
-    UserDoc, example_slot_id, is_user_slot, load_active_slot, load_user_docs, new_doc_id,
-    save_active_slot, save_user_docs,
+    UserDoc, example_slot_id, is_user_slot, load_active_slot, load_tool_library, load_user_docs,
+    new_doc_id, save_active_slot, save_tool_library, save_user_docs,
 };
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{HtmlInputElement, HtmlSelectElement};
@@ -76,6 +77,16 @@ const POST_OPTIONS: &[(&str, &str)] = &[
     ("fanuc", "Fanuc"),
     ("haas", "Haas"),
     ("okuma", "Okuma OSP"),
+];
+
+const TOOL_KIND_OPTIONS: &[(&str, &str)] = &[
+    ("end_mill", "Flat End Mill"),
+    ("ball_mill", "Ball Nose"),
+    ("bull_mill", "Bull Nose"),
+    ("drill", "Twist Drill"),
+    ("chamfer_mill", "Chamfer Mill"),
+    ("face_mill", "Face Mill"),
+    ("v_bit", "V-Bit"),
 ];
 
 #[derive(Clone, Debug)]
@@ -221,10 +232,17 @@ fn App() -> Html {
     let clip_t = use_state(|| 0.5f64);
     let clip_flip = use_state(|| false);
 
-    // CAM View & Subtractive Simulation state (zero computation while in CAD View!)
+    // CAM View, Multi-Setup & Central Tool Library state (zero computation while in CAD View!)
+    let tool_library = use_state(load_tool_library);
+    let show_tools_modal = use_state(|| false);
+    let selected_tool_idx = use_state(|| 0usize);
+    let tool_import_err = use_state(String::new);
+
     let view_mode = use_state(|| ViewMode::Cad);
     let has_cam = use_state(|| false);
     let cam_op_count = use_state(|| 0u32);
+    let cam_setups = use_state(Vec::<CamSetupInfo>::new);
+    let active_cam_setup = use_state(|| 0usize);
     let cam_building = use_state(|| false);
     let cam_ok = use_state(|| true);
     let cam_build_ms = use_state(|| 0.0f64);
@@ -250,19 +268,27 @@ fn App() -> Html {
     let cam_built_code = use_mut_ref(String::new);
     let latest_view_mode = use_mut_ref(|| ViewMode::Cad);
     let latest_cam_post = use_mut_ref(|| "grbl".to_string());
+    let latest_cam_setup = use_mut_ref(|| 0usize);
     let latest_cam_time = use_mut_ref(|| 0.0f64);
     let latest_cam_speed = use_mut_ref(|| 20.0f64);
+    let latest_tool_lib = use_mut_ref(|| (*tool_library).clone());
 
     *latest_view_mode.borrow_mut() = *view_mode;
     *latest_cam_post.borrow_mut() = (*cam_post).clone();
+    *latest_cam_setup.borrow_mut() = *active_cam_setup;
     *latest_cam_time.borrow_mut() = *cam_time_s;
     *latest_cam_speed.borrow_mut() = *cam_speed;
+    *latest_tool_lib.borrow_mut() = (*tool_library).clone();
 
     let left_pct = use_state(|| 46.0f64);
     let dragging = use_state(|| false);
 
     let editor_ref = use_node_ref();
     let viewport_ref = use_node_ref();
+    let slot_select_ref = use_node_ref();
+    let post_select_ref = use_node_ref();
+    let setup_select_ref = use_node_ref();
+    let tool_kind_select_ref = use_node_ref();
 
     // Timers: fast syntax lint (120ms), worker eval (500ms), slider scrub (50ms), autosave (400ms)
     let lint_timer = use_mut_ref(|| None::<Timeout>);
@@ -357,6 +383,8 @@ fn App() -> Html {
 
         let has_cam = has_cam.clone();
         let cam_op_count = cam_op_count.clone();
+        let cam_setups = cam_setups.clone();
+        let active_cam_setup = active_cam_setup.clone();
         let cam_building = cam_building.clone();
         let cam_ok = cam_ok.clone();
         let cam_build_ms = cam_build_ms.clone();
@@ -375,10 +403,15 @@ fn App() -> Html {
         let cam_built_code = cam_built_code.clone();
         let latest_view_mode = latest_view_mode.clone();
         let latest_cam_post = latest_cam_post.clone();
+        let latest_cam_setup = latest_cam_setup.clone();
+        let latest_tool_lib = latest_tool_lib.clone();
 
         use_effect_with(*bridge_ready, move |ready| {
             if *ready && let (Some(ed_el), Some(vp_el)) = (editor_ref.cast(), viewport_ref.cast()) {
                 let initial = latest_code.borrow().clone();
+                if let Ok(lib_json) = serde_json::to_string(&*latest_tool_lib.borrow()) {
+                    bridge::set_tool_library_json(&lib_json);
+                }
 
                 // 1. Worker callbacks
                 let ib = is_building.clone();
@@ -395,6 +428,7 @@ fn App() -> Html {
                 let at = active_tab.clone();
                 let hc = has_cam.clone();
                 let coc = cam_op_count.clone();
+                let cset_eval = cam_setups.clone();
                 let cp_eval = cam_post.clone();
                 let on_eval_done = Closure::<
                     dyn FnMut(bool, f64, String, String, String, String, String),
@@ -422,8 +456,13 @@ fn App() -> Html {
                                 .get("cam_default_post")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("grbl");
+                            let parsed_setups: Vec<CamSetupInfo> = meta
+                                .get("cam_setups")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default();
                             hc.set(script_has_cam);
                             coc.set(script_cam_ops);
+                            cset_eval.set(parsed_setups);
                             if script_has_cam && !default_post.is_empty() {
                                 cp_eval.set(default_post.to_string());
                             }
@@ -462,6 +501,8 @@ fn App() -> Html {
                 let co = cam_ok.clone();
                 let cms = cam_build_ms.clone();
                 let cpost = cam_post.clone();
+                let cset_cam = cam_setups.clone();
+                let cact_cam = active_cam_setup.clone();
                 let cgc = cam_gcode.clone();
                 let cdiags = cam_diags.clone();
                 let cstats = cam_stats.clone();
@@ -481,14 +522,27 @@ fn App() -> Html {
                 >::new(
                     move |ok: bool,
                           ms: f64,
-                          post_kind: String,
+                          meta_json: String,
                           gcode: String,
                           diags_json: String,
                           stats_json: String,
                           timeline_json: String| {
                         co.set(ok);
                         cms.set(ms);
-                        cpost.set(post_kind);
+                        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_json) {
+                            if let Some(pk) = meta.get("post_kind").and_then(|v| v.as_str()) {
+                                cpost.set(pk.to_string());
+                            }
+                            if let Some(idx) = meta.get("setup_index").and_then(|v| v.as_u64()) {
+                                cact_cam.set(idx as usize);
+                            }
+                            if let Some(setups_val) = meta.get("setups")
+                                && let Ok(parsed_setups) =
+                                    serde_json::from_value::<Vec<CamSetupInfo>>(setups_val.clone())
+                            {
+                                cset_cam.set(parsed_setups);
+                            }
+                        }
                         cgc.set(gcode);
                         cplay.set(false);
                         *cbuilt.borrow_mut() = lc_cam.borrow().clone();
@@ -686,6 +740,7 @@ fn App() -> Html {
                 let et2 = eval_timer.clone();
                 let lvm2 = latest_view_mode.clone();
                 let lcp2 = latest_cam_post.clone();
+                let lcs2 = latest_cam_setup.clone();
                 let on_run_shortcut = Closure::<dyn FnMut()>::new(move || {
                     *et2.borrow_mut() = None;
                     let src = lc2.borrow().clone();
@@ -695,7 +750,7 @@ fn App() -> Html {
                     } else {
                         bridge::request_eval(&src, q, false);
                         if *lvm2.borrow() == ViewMode::Cam {
-                            bridge::request_build_cam(&src, &lcp2.borrow());
+                            bridge::request_build_cam(&src, *lcs2.borrow(), &lcp2.borrow());
                         }
                     }
                 });
@@ -781,11 +836,79 @@ fn App() -> Html {
         });
     }
 
+    // Keep controlled <select> DOM `.value` properties in sync with Yew state
+    // (HTML <select> ignores attribute updates to `value` / `option[selected]` once mutated).
+    {
+        let slot_select_ref = slot_select_ref.clone();
+        use_effect_with(
+            (
+                (*active_slot).clone(),
+                user_docs.len(),
+                pending_untitled_nav.is_some(),
+            ),
+            move |(slot, _, _)| {
+                if let Some(sel) = slot_select_ref.cast::<HtmlSelectElement>() {
+                    sel.set_value(slot);
+                }
+                || ()
+            },
+        );
+    }
+    {
+        let post_select_ref = post_select_ref.clone();
+        use_effect_with(((*cam_post).clone(), *view_mode), move |(post, _)| {
+            if let Some(sel) = post_select_ref.cast::<HtmlSelectElement>() {
+                sel.set_value(post);
+            }
+            || ()
+        });
+    }
+    {
+        let setup_select_ref = setup_select_ref.clone();
+        use_effect_with(
+            (*active_cam_setup, cam_setups.len(), *view_mode),
+            move |&(idx, _, _)| {
+                if let Some(sel) = setup_select_ref.cast::<HtmlSelectElement>() {
+                    sel.set_value(&idx.to_string());
+                }
+                || ()
+            },
+        );
+    }
+    {
+        let tool_kind_select_ref = tool_kind_select_ref.clone();
+        let active_kind = tool_library
+            .get((*selected_tool_idx).min(tool_library.len().saturating_sub(1)))
+            .map(|t| t.kind.clone())
+            .unwrap_or_default();
+        use_effect_with(
+            (*show_tools_modal, *selected_tool_idx, active_kind),
+            move |(open, _, kind)| {
+                if *open && let Some(sel) = tool_kind_select_ref.cast::<HtmlSelectElement>() {
+                    sel.set_value(kind);
+                }
+                || ()
+            },
+        );
+    }
+
+    // Sync Tool Library to localStorage and JS worker bridge
+    {
+        use_effect_with((*bridge_ready, (*tool_library).clone()), |(ready, lib)| {
+            save_tool_library(lib);
+            if *ready && let Ok(json) = serde_json::to_string(lib) {
+                bridge::set_tool_library_json(&json);
+            }
+            || ()
+        });
+    }
+
     // Sync CAD vs CAM viewport mode and trigger on-demand CAM build when entering CAM View
     {
         let latest_code = latest_code.clone();
         let cam_built_code = cam_built_code.clone();
         let cam_playing = cam_playing.clone();
+        let latest_cam_setup = latest_cam_setup.clone();
         use_effect_with((*bridge_ready, *view_mode), move |&(ready, mode)| {
             if ready {
                 match mode {
@@ -798,7 +921,7 @@ fn App() -> Html {
                         let src = latest_code.borrow().clone();
                         if !src.trim().is_empty() && *cam_built_code.borrow() != src {
                             // Use empty post override on fresh build so the script's own `post:` option wins
-                            bridge::request_build_cam(&src, "");
+                            bridge::request_build_cam(&src, *latest_cam_setup.borrow(), "");
                         }
                     }
                 }
@@ -950,6 +1073,9 @@ fn App() -> Html {
         let cam_stats = cam_stats.clone();
         let cam_time_s = cam_time_s.clone();
         let cam_total_s = cam_total_s.clone();
+        let cam_setups = cam_setups.clone();
+        let active_cam_setup = active_cam_setup.clone();
+        let latest_cam_setup = latest_cam_setup.clone();
 
         Callback::from(move |(slot_id, src): (String, String)| {
             // Flush any pending autosave before switching
@@ -968,6 +1094,9 @@ fn App() -> Html {
             cam_playing.set(false);
             *cam_player.borrow_mut() = None;
             *cam_built_code.borrow_mut() = String::new();
+            *latest_cam_setup.borrow_mut() = 0;
+            active_cam_setup.set(0);
+            cam_setups.set(Vec::new());
             cam_diags.set(Vec::new());
             cam_gcode.set(String::new());
             cam_stats.set(CamStats::default());
@@ -998,7 +1127,7 @@ fn App() -> Html {
                 bridge::request_eval(&src, q, true);
                 if *latest_view_mode.borrow() == ViewMode::Cam {
                     if src.contains("show_cam") || src.contains("cam_job") {
-                        bridge::request_build_cam(&src, "");
+                        bridge::request_build_cam(&src, 0, "");
                     } else {
                         view_mode.set(ViewMode::Cad);
                     }
@@ -1442,6 +1571,7 @@ fn App() -> Html {
         let eval_timer = eval_timer.clone();
         let view_mode = view_mode.clone();
         let cam_post = cam_post.clone();
+        let active_cam_setup = active_cam_setup.clone();
         Callback::from(move |_| {
             *eval_timer.borrow_mut() = None;
             let src = latest_code.borrow().clone();
@@ -1450,8 +1580,25 @@ fn App() -> Html {
             } else {
                 bridge::request_eval(&src, *quality, false);
                 if *view_mode == ViewMode::Cam {
-                    bridge::request_build_cam(&src, &cam_post);
+                    bridge::request_build_cam(&src, *active_cam_setup, &cam_post);
                 }
+            }
+        })
+    };
+
+    let on_select_setup = {
+        let active_cam_setup = active_cam_setup.clone();
+        let latest_cam_setup = latest_cam_setup.clone();
+        let cam_playing = cam_playing.clone();
+        let latest_code = latest_code.clone();
+        let cam_post = cam_post.clone();
+        Callback::from(move |idx: usize| {
+            cam_playing.set(false);
+            *latest_cam_setup.borrow_mut() = idx;
+            active_cam_setup.set(idx);
+            let src = latest_code.borrow().clone();
+            if !src.trim().is_empty() {
+                bridge::request_build_cam(&src, idx, &cam_post);
             }
         })
     };
@@ -1470,6 +1617,8 @@ fn App() -> Html {
     let on_export_gcode = {
         let cam_gcode = cam_gcode.clone();
         let cam_post = cam_post.clone();
+        let cam_setups = cam_setups.clone();
+        let active_cam_setup = active_cam_setup.clone();
         let latest_slot = latest_slot.clone();
         let latest_code = latest_code.clone();
         Callback::from(move |_| {
@@ -1479,11 +1628,134 @@ fn App() -> Html {
             let src = latest_code.borrow().clone();
             let stem = export_stem_for_slot(&latest_slot.borrow(), &src);
             let ext = if *cam_post == "okuma" { "min" } else { "nc" };
-            bridge::download_text_file(
-                &format!("{stem}_{}.{ext}", *cam_post),
-                &cam_gcode,
-                "text/plain",
+            let filename = if cam_setups.len() > 1
+                && let Some(s) = cam_setups.get(*active_cam_setup)
+            {
+                let setup_stem = sanitize_filename_stem(Some(&s.name));
+                format!("{stem}_s{}_{setup_stem}_{}.{ext}", s.index + 1, *cam_post)
+            } else {
+                format!("{stem}_{}.{ext}", *cam_post)
+            };
+            bridge::download_text_file(&filename, &cam_gcode, "text/plain");
+        })
+    };
+
+    // Tool Library modal actions
+    let on_close_tools_modal = {
+        let show_tools_modal = show_tools_modal.clone();
+        let tool_library = tool_library.clone();
+        let latest_code = latest_code.clone();
+        let quality = quality.clone();
+        let view_mode = view_mode.clone();
+        let active_cam_setup = active_cam_setup.clone();
+        let cam_post = cam_post.clone();
+        let cam_built_code = cam_built_code.clone();
+        Callback::from(move |_| {
+            show_tools_modal.set(false);
+            save_tool_library(&tool_library);
+            if let Ok(json) = serde_json::to_string(&*tool_library) {
+                bridge::set_tool_library_json(&json);
+            }
+            *cam_built_code.borrow_mut() = String::new();
+            let src = latest_code.borrow().clone();
+            if !src.trim().is_empty() {
+                bridge::request_eval(&src, *quality, false);
+                if *view_mode == ViewMode::Cam {
+                    bridge::request_build_cam(&src, *active_cam_setup, &cam_post);
+                }
+            }
+        })
+    };
+
+    let on_add_tool = {
+        let tool_library = tool_library.clone();
+        let selected_tool_idx = selected_tool_idx.clone();
+        Callback::from(move |_| {
+            let mut list = (*tool_library).clone();
+            let next_num = list.iter().map(|t| t.number).max().unwrap_or(0) + 1;
+            list.push(ToolLibraryEntry {
+                number: next_num,
+                name: format!("Tool {next_num}"),
+                kind: "end_mill".into(),
+                diameter: 6.0,
+                flute_length: 18.0,
+                length: 40.0,
+                shank_diameter: 6.0,
+                flutes: 3,
+                corner_radius: 0.0,
+                angle_deg: 90.0,
+                tip_diameter: 0.0,
+                tip_radius: 0.0,
+                nominal_rpm: 12000.0,
+                nominal_feed: 900.0,
+                nominal_plunge_feed: 300.0,
+            });
+            let new_idx = list.len() - 1;
+            tool_library.set(list);
+            selected_tool_idx.set(new_idx);
+        })
+    };
+
+    let on_delete_tool = {
+        let tool_library = tool_library.clone();
+        let selected_tool_idx = selected_tool_idx.clone();
+        Callback::from(move |_| {
+            let mut list = (*tool_library).clone();
+            if list.len() <= 1 {
+                return;
+            }
+            let idx = (*selected_tool_idx).min(list.len() - 1);
+            list.remove(idx);
+            let next_idx = idx.min(list.len().saturating_sub(1));
+            tool_library.set(list);
+            selected_tool_idx.set(next_idx);
+        })
+    };
+
+    let on_reset_tools = {
+        let tool_library = tool_library.clone();
+        let selected_tool_idx = selected_tool_idx.clone();
+        let tool_import_err = tool_import_err.clone();
+        Callback::from(move |_| {
+            tool_library.set(default_tool_library());
+            selected_tool_idx.set(0);
+            tool_import_err.set(String::new());
+        })
+    };
+
+    let on_export_tools = {
+        let tool_library = tool_library.clone();
+        Callback::from(move |_| {
+            if let Ok(json) = serde_json::to_string_pretty(&*tool_library) {
+                bridge::download_text_file("codecad_tools.json", &json, "application/json");
+            }
+        })
+    };
+
+    let on_import_tools = {
+        let tool_library = tool_library.clone();
+        let selected_tool_idx = selected_tool_idx.clone();
+        let tool_import_err = tool_import_err.clone();
+        Callback::from(move |_| {
+            let tl = tool_library.clone();
+            let sti = selected_tool_idx.clone();
+            let tie = tool_import_err.clone();
+            let cb = Closure::<dyn FnMut(String, String)>::new(
+                move |_fname: String, content: String| match serde_json::from_str::<
+                    Vec<ToolLibraryEntry>,
+                >(&content)
+                {
+                    Ok(parsed) if !parsed.is_empty() => {
+                        tl.set(parsed);
+                        sti.set(0);
+                        tie.set(String::new());
+                    }
+                    Ok(_) => tie.set("Imported tool library JSON was empty.".into()),
+                    Err(e) => tie.set(format!("Invalid tool library JSON: {e}")),
+                },
             );
+            bridge::open_text_file(&cb);
+            cb.forget();
         })
     };
 
@@ -1687,6 +1959,7 @@ fn App() -> Html {
                     </div>
 
                     <select
+                        ref={slot_select_ref}
                         class="select slot-select"
                         value={(*active_slot).clone()}
                         onchange={on_slot_change}
@@ -1785,12 +2058,35 @@ fn App() -> Html {
                         >
                             <span>{"CAM"}</span>
                             { if *has_cam && *cam_op_count > 0 {
-                                html! { <span class="mode-pill">{format!("{}", *cam_op_count)}</span> }
+                                html! {
+                                    <span class="mode-pill">
+                                        { if cam_setups.len() > 1 {
+                                            format!("{}s", cam_setups.len())
+                                        } else {
+                                            format!("{}", *cam_op_count)
+                                        }}
+                                    </span>
+                                }
                             } else {
                                 html! {}
                             }}
                         </button>
                     </div>
+
+                    <button
+                        class={classes!("btn", (*show_tools_modal).then_some("btn-active"))}
+                        onclick={{
+                            let stm = show_tools_modal.clone();
+                            let tie = tool_import_err.clone();
+                            Callback::from(move |_| {
+                                tie.set(String::new());
+                                stm.set(true);
+                            })
+                        }}
+                        title="Edit reusable central Tool Library (reference in scripts via tool(1) or tool(\"name\"))"
+                    >
+                        {format!("Tools ({})", tool_library.len())}
+                    </button>
 
                     { if *is_building || *cam_building {
                         html! {
@@ -1826,6 +2122,7 @@ fn App() -> Html {
                         html! {
                             <>
                                 <select
+                                    ref={post_select_ref}
                                     class="select"
                                     value={(*cam_post).clone()}
                                     onchange={on_post_change.clone()}
@@ -2150,6 +2447,41 @@ fn App() -> Html {
                                     <button class="vp-cancel" onclick={on_cancel_click.clone()}>{"Cancel"}</button>
                                 </div>
                             </>
+                        }
+                    } else {
+                        html! {}
+                    }}
+
+                    { if in_cam && cam_setups.len() > 1 {
+                        let on_setup_change = {
+                            let on_sel = on_select_setup.clone();
+                            Callback::from(move |e: Event| {
+                                if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>()
+                                    && let Ok(idx) = sel.value().parse::<usize>()
+                                {
+                                    on_sel.emit(idx);
+                                }
+                            })
+                        };
+                        html! {
+                            <div class="cam-setup-bar" title="Switch between CAM setups defined in this script">
+                                <span class="cam-setup-label">{"Setup"}</span>
+                                <select
+                                    ref={setup_select_ref}
+                                    class="select cam-setup-select"
+                                    value={active_cam_setup.to_string()}
+                                    onchange={on_setup_change}
+                                >
+                                    { for cam_setups.iter().map(|s| {
+                                        let idx = s.index;
+                                        html! {
+                                            <option value={idx.to_string()} selected={idx == *active_cam_setup}>
+                                                {format!("S{}: {} ({} ops)", idx + 1, s.name, s.op_count)}
+                                            </option>
+                                        }
+                                    }) }
+                                </select>
+                            </div>
                         }
                     } else {
                         html! {}
@@ -2614,6 +2946,456 @@ fn App() -> Html {
                                     </div>
                                 </div>
                             </form>
+                        </div>
+                    </div>
+                }
+            } else { html! {} } }
+
+            { if *show_tools_modal {
+                let idx = (*selected_tool_idx).min(tool_library.len().saturating_sub(1));
+                let cur_tool = tool_library.get(idx).cloned();
+                let update_field = {
+                    let tl = tool_library.clone();
+                    move |f: Box<dyn Fn(&mut ToolLibraryEntry)>| {
+                        let mut list = (*tl).clone();
+                        if let Some(item) = list.get_mut(idx) {
+                            f(item);
+                            tl.set(list);
+                        }
+                    }
+                };
+                html! {
+                    <div
+                        class="modal-backdrop"
+                        onclick={on_close_tools_modal.clone()}
+                    >
+                        <div
+                            class="modal-card modal-tools"
+                            onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}
+                        >
+                            <div class="modal-header">
+                                <span>{"Central Tool Library"}</span>
+                                <button class="modal-close" onclick={on_close_tools_modal.clone()}>{"✕"}</button>
+                            </div>
+
+                            <div class="tools-layout">
+                                <div class="tools-sidebar">
+                                    <div class="tools-list">
+                                        { for tool_library.iter().enumerate().map(|(i, t)| {
+                                            let active = i == idx;
+                                            let sti = selected_tool_idx.clone();
+                                            html! {
+                                                <button
+                                                    class={classes!("tool-row", active.then_some("active"))}
+                                                    onclick={Callback::from(move |_| sti.set(i))}
+                                                >
+                                                    <span class="tool-num">{format!("T{}", t.number)}</span>
+                                                    <span class="tool-info">
+                                                        <span class="tool-name">{&t.name}</span>
+                                                        <span class="tool-sub">
+                                                            {format!("⌀{:.2} · {}", t.diameter, t.kind_display())}
+                                                        </span>
+                                                    </span>
+                                                </button>
+                                            }
+                                        }) }
+                                    </div>
+                                    <div class="tools-sidebar-actions">
+                                        <button class="btn btn-primary" onclick={on_add_tool.clone()}>{"+ Add"}</button>
+                                        <button class="btn" onclick={on_import_tools.clone()} title="Import tool library JSON">{"Import"}</button>
+                                        <button class="btn" onclick={on_export_tools.clone()} title="Export tool library JSON">{"Export"}</button>
+                                        <button class="btn" onclick={on_reset_tools.clone()} title="Restore default starter tools">{"Reset"}</button>
+                                    </div>
+                                </div>
+
+                                <div class="tools-editor">
+                                    { if !tool_import_err.is_empty() {
+                                        html! { <div class="diag-item">{(*tool_import_err).clone()}</div> }
+                                    } else { html! {} } }
+
+                                    { if let Some(t) = cur_tool {
+                                        let kind_str = t.kind.clone();
+                                        let is_bull = kind_str == "bull_mill";
+                                        let is_angled = matches!(kind_str.as_str(), "drill" | "chamfer_mill" | "v_bit");
+                                        let is_chamfer = kind_str == "chamfer_mill";
+                                        let is_vbit = kind_str == "v_bit";
+                                        let tnum = t.number;
+                                        let tname = t.name.clone();
+                                        html! {
+                                            <>
+                                                <div class="tool-snippet-bar">
+                                                    <span>
+                                                        {"Use in script: "}
+                                                        <code>{format!("tool({tnum})")}</code>
+                                                        {" or "}
+                                                        <code>{format!("tool(\"{tname}\")")}</code>
+                                                    </span>
+                                                    <button
+                                                        class="vp-btn active"
+                                                        onclick={Callback::from(move |_| bridge::insert_at_cursor(&format!("tool({tnum})")))}
+                                                    >
+                                                        {"Insert"}
+                                                    </button>
+                                                </div>
+
+                                                <div class="tools-form-grid">
+                                                    <label class="tool-field">
+                                                        <span>{"Tool # (T)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            min="1"
+                                                            step="1"
+                                                            value={t.number.to_string()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<u32>()
+                                                                        && v > 0
+                                                                    {
+                                                                        uf(Box::new(move |item| item.number = v));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field tool-field-wide">
+                                                        <span>{"Name"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="text"
+                                                            value={t.name.clone()}
+                                                            oninput={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: InputEvent| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>() {
+                                                                        let val = inp.value();
+                                                                        uf(Box::new(move |item| item.name = val.clone()));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field tool-field-wide">
+                                                        <span>{"Geometry Type"}</span>
+                                                        <select
+                                                            ref={tool_kind_select_ref}
+                                                            class="modal-input"
+                                                            value={t.kind.clone()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
+                                                                        let val = sel.value();
+                                                                        uf(Box::new(move |item| {
+                                                                            item.kind = val.clone();
+                                                                            if val == "drill" && item.angle_deg <= 90.0 {
+                                                                                item.angle_deg = 118.0;
+                                                                            } else if val == "chamfer_mill" {
+                                                                                item.angle_deg = 90.0;
+                                                                            } else if val == "v_bit" {
+                                                                                item.angle_deg = 60.0;
+                                                                            } else if val == "bull_mill" && item.corner_radius <= 0.0 {
+                                                                                item.corner_radius = (item.diameter * 0.15).max(0.5);
+                                                                            }
+                                                                        }));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        >
+                                                            { for TOOL_KIND_OPTIONS.iter().map(|(id, lbl)| {
+                                                                html! {
+                                                                    <option value={*id} selected={t.kind == *id}>{*lbl}</option>
+                                                                }
+                                                            }) }
+                                                        </select>
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Diameter (mm)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="0.1"
+                                                            min="0.1"
+                                                            value={format!("{:.3}", t.diameter).trim_end_matches('0').trim_end_matches('.').to_string()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                        && v > 0.0
+                                                                    {
+                                                                        uf(Box::new(move |item| {
+                                                                            item.diameter = v;
+                                                                            item.shank_diameter = v;
+                                                                        }));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Flute Len (mm)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="0.5"
+                                                            min="1"
+                                                            value={format!("{:.2}", t.flute_length).trim_end_matches('0').trim_end_matches('.').to_string()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                        && v > 0.0
+                                                                    {
+                                                                        uf(Box::new(move |item| item.flute_length = v));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Stickout Len (mm)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="1"
+                                                            min="5"
+                                                            value={format!("{:.2}", t.length).trim_end_matches('0').trim_end_matches('.').to_string()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                        && v > 0.0
+                                                                    {
+                                                                        uf(Box::new(move |item| item.length = v));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Flutes"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="1"
+                                                            min="1"
+                                                            value={t.flutes.to_string()}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<u32>()
+                                                                        && v > 0
+                                                                    {
+                                                                        uf(Box::new(move |item| item.flutes = v));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    { if is_bull {
+                                                        html! {
+                                                            <label class="tool-field">
+                                                                <span>{"Corner Radius (mm)"}</span>
+                                                                <input
+                                                                    class="modal-input"
+                                                                    type="number"
+                                                                    step="0.1"
+                                                                    min="0.05"
+                                                                    value={format!("{:.2}", t.corner_radius)}
+                                                                    onchange={{
+                                                                        let uf = update_field.clone();
+                                                                        Callback::from(move |e: Event| {
+                                                                            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                                && let Ok(v) = inp.value().parse::<f64>()
+                                                                            {
+                                                                                uf(Box::new(move |item| item.corner_radius = v.max(0.0)));
+                                                                            }
+                                                                        })
+                                                                    }}
+                                                                />
+                                                            </label>
+                                                        }
+                                                    } else { html! {} } }
+
+                                                    { if is_angled {
+                                                        html! {
+                                                            <label class="tool-field">
+                                                                <span>{"Included Angle (°)"}</span>
+                                                                <input
+                                                                    class="modal-input"
+                                                                    type="number"
+                                                                    step="1"
+                                                                    min="15"
+                                                                    max="170"
+                                                                    value={format!("{:.1}", t.angle_deg)}
+                                                                    onchange={{
+                                                                        let uf = update_field.clone();
+                                                                        Callback::from(move |e: Event| {
+                                                                            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                                && let Ok(v) = inp.value().parse::<f64>()
+                                                                            {
+                                                                                uf(Box::new(move |item| item.angle_deg = v.clamp(10.0, 175.0)));
+                                                                            }
+                                                                        })
+                                                                    }}
+                                                                />
+                                                            </label>
+                                                        }
+                                                    } else { html! {} } }
+
+                                                    { if is_chamfer {
+                                                        html! {
+                                                            <label class="tool-field">
+                                                                <span>{"Flat Tip ⌀ (mm)"}</span>
+                                                                <input
+                                                                    class="modal-input"
+                                                                    type="number"
+                                                                    step="0.1"
+                                                                    min="0"
+                                                                    value={format!("{:.2}", t.tip_diameter)}
+                                                                    onchange={{
+                                                                        let uf = update_field.clone();
+                                                                        Callback::from(move |e: Event| {
+                                                                            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                                && let Ok(v) = inp.value().parse::<f64>()
+                                                                            {
+                                                                                uf(Box::new(move |item| item.tip_diameter = v.max(0.0)));
+                                                                            }
+                                                                        })
+                                                                    }}
+                                                                />
+                                                            </label>
+                                                        }
+                                                    } else { html! {} } }
+
+                                                    { if is_vbit {
+                                                        html! {
+                                                            <label class="tool-field">
+                                                                <span>{"Tip Radius (mm)"}</span>
+                                                                <input
+                                                                    class="modal-input"
+                                                                    type="number"
+                                                                    step="0.05"
+                                                                    min="0"
+                                                                    value={format!("{:.2}", t.tip_radius)}
+                                                                    onchange={{
+                                                                        let uf = update_field.clone();
+                                                                        Callback::from(move |e: Event| {
+                                                                            if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                                && let Ok(v) = inp.value().parse::<f64>()
+                                                                            {
+                                                                                uf(Box::new(move |item| item.tip_radius = v.max(0.0)));
+                                                                            }
+                                                                        })
+                                                                    }}
+                                                                />
+                                                            </label>
+                                                        }
+                                                    } else { html! {} } }
+
+                                                    <label class="tool-field">
+                                                        <span>{"Spindle (RPM)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="500"
+                                                            min="100"
+                                                            value={format!("{:.0}", t.nominal_rpm)}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                    {
+                                                                        uf(Box::new(move |item| item.nominal_rpm = v.max(0.0)));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Feed (mm/min)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="25"
+                                                            min="10"
+                                                            value={format!("{:.0}", t.nominal_feed)}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                    {
+                                                                        uf(Box::new(move |item| item.nominal_feed = v.max(1.0)));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+
+                                                    <label class="tool-field">
+                                                        <span>{"Plunge (mm/min)"}</span>
+                                                        <input
+                                                            class="modal-input"
+                                                            type="number"
+                                                            step="10"
+                                                            min="10"
+                                                            value={format!("{:.0}", t.nominal_plunge_feed)}
+                                                            onchange={{
+                                                                let uf = update_field.clone();
+                                                                Callback::from(move |e: Event| {
+                                                                    if let Some(inp) = e.target_dyn_into::<HtmlInputElement>()
+                                                                        && let Ok(v) = inp.value().parse::<f64>()
+                                                                    {
+                                                                        uf(Box::new(move |item| item.nominal_plunge_feed = v.max(1.0)));
+                                                                    }
+                                                                })
+                                                            }}
+                                                        />
+                                                    </label>
+                                                </div>
+
+                                                <div class="modal-actions">
+                                                    <div class="modal-actions-left">
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-danger"
+                                                            disabled={tool_library.len() <= 1}
+                                                            onclick={on_delete_tool.clone()}
+                                                        >
+                                                            {"Delete Tool"}
+                                                        </button>
+                                                    </div>
+                                                    <div class="modal-actions-right">
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-primary"
+                                                            onclick={on_close_tools_modal.clone()}
+                                                        >
+                                                            {"Apply & Close"}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </>
+                                        }
+                                    } else { html! {} } }
+                                </div>
+                            </div>
                         </div>
                     </div>
                 }
