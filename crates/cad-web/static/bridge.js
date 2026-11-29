@@ -675,6 +675,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
     alpha: true,
+    stencil: true,
     powerPreference: "high-performance",
   });
   renderer.localClippingEnabled = true;
@@ -717,6 +718,11 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   const modelGroup = new THREE.Group();
   scene.add(modelGroup);
 
+  // Stencil-based solid cross-section caps (one stencil+cap pair per solid part)
+  const capGroup = new THREE.Group();
+  capGroup.visible = false;
+  scene.add(capGroup);
+
   const highlightGroup = new THREE.Group();
   scene.add(highlightGroup);
 
@@ -738,6 +744,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     depthWrite: false,
   });
   const clipQuad = new THREE.Mesh(clipQuadGeo, clipQuadMat);
+  clipQuad.renderOrder = 200;
   const clipBorderGeo = new THREE.EdgesGeometry(clipQuadGeo);
   const clipBorderMat = new THREE.LineBasicMaterial({
     color: 0x60a5fa,
@@ -745,9 +752,90 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     opacity: 0.55,
   });
   const clipBorder = new THREE.LineSegments(clipBorderGeo, clipBorderMat);
+  clipBorder.renderOrder = 201;
   clipGuideGroup.add(clipQuad);
   clipGuideGroup.add(clipBorder);
   scene.add(clipGuideGroup);
+
+  // Shared stencil materials for solid section capping
+  const stencilBackMat = new THREE.MeshBasicMaterial({
+    depthWrite: false,
+    depthTest: false,
+    colorWrite: false,
+    side: THREE.BackSide,
+    stencilWrite: true,
+    stencilFunc: THREE.AlwaysStencilFunc,
+    stencilFail: THREE.IncrementWrapStencilOp,
+    stencilZFail: THREE.IncrementWrapStencilOp,
+    stencilZPass: THREE.IncrementWrapStencilOp,
+    clippingPlanes: [clipPlane],
+  });
+  const stencilFrontMat = new THREE.MeshBasicMaterial({
+    depthWrite: false,
+    depthTest: false,
+    colorWrite: false,
+    side: THREE.FrontSide,
+    stencilWrite: true,
+    stencilFunc: THREE.AlwaysStencilFunc,
+    stencilFail: THREE.DecrementWrapStencilOp,
+    stencilZFail: THREE.DecrementWrapStencilOp,
+    stencilZPass: THREE.DecrementWrapStencilOp,
+    clippingPlanes: [clipPlane],
+  });
+  const capPlaneGeo = new THREE.PlaneGeometry(1, 1);
+
+  // Dedicated Fresnel X-Ray shader so silhouettes, holes, and internal cavities read
+  // clearly even with Edges turned off (never looks blank or washed out).
+  const XRAY_VERT = `
+    varying vec3 vNormalView;
+    varying vec3 vViewPos;
+    varying vec3 vWorldPos;
+    void main() {
+      vec4 worldPos = modelMatrix * vec4(position, 1.0);
+      vWorldPos = worldPos.xyz;
+      vec4 mvPos = viewMatrix * worldPos;
+      vViewPos = -mvPos.xyz;
+      vNormalView = normalize(normalMatrix * normal);
+      gl_Position = projectionMatrix * mvPos;
+    }
+  `;
+  const XRAY_FRAG = `
+    uniform vec3 uColor;
+    uniform vec4 uClipPlane;
+    uniform float uClipEnabled;
+    varying vec3 vNormalView;
+    varying vec3 vViewPos;
+    varying vec3 vWorldPos;
+    void main() {
+      if (uClipEnabled > 0.5 && dot(vWorldPos, uClipPlane.xyz) + uClipPlane.w < 0.0) {
+        discard;
+      }
+      vec3 N = normalize(vNormalView);
+      vec3 V = normalize(vViewPos);
+      float ndotv = abs(dot(N, V));
+      float fresnel = pow(1.0 - ndotv, 1.75);
+      vec3 bodyCol = uColor * (0.65 + 0.35 * ndotv);
+      vec3 rimCol  = mix(uColor, vec3(1.0), 0.58);
+      vec3 col = mix(bodyCol, rimCol, fresnel);
+      float alpha = clamp(0.18 + 0.72 * fresnel, 0.18, 0.90);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `;
+
+  function makeXrayMaterial(baseColor) {
+    return new THREE.ShaderMaterial({
+      vertexShader: XRAY_VERT,
+      fragmentShader: XRAY_FRAG,
+      uniforms: {
+        uColor: { value: baseColor.clone() },
+        uClipPlane: { value: new THREE.Vector4(0, 0, -1, 0) },
+        uClipEnabled: { value: 0.0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+  }
 
   const highlightMat = new THREE.MeshStandardMaterial({
     color: 0x99ccff,
@@ -818,6 +906,10 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   function clearHighlight() {
     if (highlightGroup.children.length === 0) return;
     for (const obj of [...highlightGroup.children]) {
+      // Detach shared vertex attributes before disposing so we only free the
+      // highlight's own index buffer and NEVER delete modelGroup's GPU VBOs!
+      obj.geometry.deleteAttribute("position");
+      obj.geometry.deleteAttribute("normal");
       obj.geometry.dispose();
       highlightGroup.remove(obj);
     }
@@ -983,6 +1075,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   function updateClipPlaneGeometry() {
     if (!clipState.enabled || currentBounds.isEmpty()) {
       clipGuideGroup.visible = false;
+      capGroup.visible = false;
       return;
     }
 
@@ -990,29 +1083,68 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     const max = currentBounds.max;
     const size = currentBounds.getSize(new THREE.Vector3());
     const center = currentBounds.getCenter(new THREE.Vector3());
+    const diag = Math.max(size.length(), 20);
     const pad = Math.max(size.x, size.y, size.z, 10) * 0.04;
     const sign = clipState.flip ? 1 : -1;
 
-    let pos = 0;
+    const cutPos = new THREE.Vector3();
+    const outNormal = new THREE.Vector3();
+
     if (clipState.axis === "x") {
-      pos = THREE.MathUtils.lerp(min.x - pad, max.x + pad, clipState.t);
+      const pos = THREE.MathUtils.lerp(min.x - pad, max.x + pad, clipState.t);
       clipPlane.set(new THREE.Vector3(sign, 0, 0), -sign * pos);
-      clipGuideGroup.position.set(pos, center.y, center.z);
+      cutPos.set(pos, center.y, center.z);
+      outNormal.set(-sign, 0, 0);
+      clipGuideGroup.position.copy(cutPos);
       clipGuideGroup.rotation.set(0, Math.PI / 2, 0);
       clipGuideGroup.scale.set(Math.max(size.z * 1.25, 16), Math.max(size.y * 1.25, 16), 1);
     } else if (clipState.axis === "y") {
-      pos = THREE.MathUtils.lerp(min.y - pad, max.y + pad, clipState.t);
+      const pos = THREE.MathUtils.lerp(min.y - pad, max.y + pad, clipState.t);
       clipPlane.set(new THREE.Vector3(0, sign, 0), -sign * pos);
-      clipGuideGroup.position.set(center.x, pos, center.z);
+      cutPos.set(center.x, pos, center.z);
+      outNormal.set(0, -sign, 0);
+      clipGuideGroup.position.copy(cutPos);
       clipGuideGroup.rotation.set(Math.PI / 2, 0, 0);
       clipGuideGroup.scale.set(Math.max(size.x * 1.25, 16), Math.max(size.z * 1.25, 16), 1);
     } else {
-      pos = THREE.MathUtils.lerp(min.z - pad, max.z + pad, clipState.t);
+      const pos = THREE.MathUtils.lerp(min.z - pad, max.z + pad, clipState.t);
       clipPlane.set(new THREE.Vector3(0, 0, sign), -sign * pos);
-      clipGuideGroup.position.set(center.x, center.y, pos);
+      cutPos.set(center.x, center.y, pos);
+      outNormal.set(0, 0, -sign);
+      clipGuideGroup.position.copy(cutPos);
       clipGuideGroup.rotation.set(0, 0, 0);
       clipGuideGroup.scale.set(Math.max(size.x * 1.25, 16), Math.max(size.y * 1.25, 16), 1);
     }
+
+    // Align every solid section cap quad right onto the cut plane facing outward
+    const lookTarget = cutPos.clone().add(outNormal);
+    for (const child of capGroup.children) {
+      if (child.userData && child.userData.isCapQuad) {
+        child.position.copy(cutPos);
+        child.up.set(0, 0, 1);
+        if (Math.abs(outNormal.z) > 0.9) {
+          child.up.set(0, 1, 0);
+        }
+        child.lookAt(lookTarget);
+        child.scale.set(diag * 2.5, diag * 2.5, 1);
+      }
+    }
+
+    // Sync clip uniform on every Fresnel X-Ray material
+    for (const mesh of modelGroup.children) {
+      const xm = mesh.userData && mesh.userData.xrayMat;
+      if (xm) {
+        xm.uniforms.uClipEnabled.value = 1.0;
+        xm.uniforms.uClipPlane.value.set(
+          clipPlane.normal.x,
+          clipPlane.normal.y,
+          clipPlane.normal.z,
+          clipPlane.constant
+        );
+      }
+    }
+
+    capGroup.visible = !opts.xray && !opts.wireframe;
     clipGuideGroup.visible = true;
   }
 
@@ -1025,15 +1157,24 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     highlightMat.clippingPlanes = planes;
     highlightMat.needsUpdate = true;
 
+    const solidCapped = clipState.enabled && !opts.xray && !opts.wireframe;
+
     for (const mesh of modelGroup.children) {
-      if (mesh.material) {
-        mesh.material.wireframe = opts.wireframe;
-        mesh.material.transparent = opts.xray;
-        mesh.material.opacity = opts.xray ? 0.42 : 1.0;
-        mesh.material.depthWrite = !opts.xray;
-        mesh.material.clippingPlanes = planes;
-        mesh.material.side = clipState.enabled ? THREE.DoubleSide : THREE.FrontSide;
-        mesh.material.needsUpdate = true;
+      const ud = mesh.userData;
+      if (!ud || !ud.solidMat || !ud.xrayMat) continue;
+
+      if (opts.xray) {
+        ud.xrayMat.wireframe = opts.wireframe;
+        ud.xrayMat.uniforms.uClipEnabled.value = clipState.enabled ? 1.0 : 0.0;
+        mesh.material = ud.xrayMat;
+      } else {
+        ud.solidMat.wireframe = opts.wireframe;
+        ud.solidMat.clippingPlanes = planes;
+        // FrontSide when solid-capped so the stencil cap cleanly seals the solid;
+        // DoubleSide in wireframe section so internal surfaces stay visible.
+        ud.solidMat.side = clipState.enabled && !solidCapped ? THREE.DoubleSide : THREE.FrontSide;
+        ud.solidMat.needsUpdate = true;
+        mesh.material = ud.solidMat;
       }
     }
     for (const line of edgeGroup.children) {
@@ -1049,9 +1190,16 @@ function mountViewport(container, onFaceHover, onFaceClick) {
   function clearMeshes() {
     clearHighlight();
     lastHoverKey = "";
+    for (const obj of [...capGroup.children]) {
+      if (obj.userData && obj.userData.ownsMaterial && obj.material) {
+        obj.material.dispose();
+      }
+      capGroup.remove(obj);
+    }
     for (const obj of [...modelGroup.children]) {
       obj.geometry.dispose();
-      obj.material.dispose();
+      if (obj.userData && obj.userData.solidMat) obj.userData.solidMat.dispose();
+      if (obj.userData && obj.userData.xrayMat) obj.userData.xrayMat.dispose();
       modelGroup.remove(obj);
     }
     for (const obj of [...edgeGroup.children]) {
@@ -1065,6 +1213,7 @@ function mountViewport(container, onFaceHover, onFaceClick) {
     clearMeshes();
     currentBounds = new THREE.Box3();
 
+    let partIdx = 0;
     for (const p of parts || []) {
       const geo = new THREE.BufferGeometry();
       // Zero-copy: p.positions / p.normals / p.indices are transferred TypedArrays from the Worker!
@@ -1077,8 +1226,9 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
       geo.computeBoundingBox();
 
+      const baseColor = new THREE.Color(p.color || "#5b9bd5");
       const mat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(p.color || "#5b9bd5"),
+        color: baseColor,
         roughness: 0.36,
         metalness: 0.14,
         polygonOffset: true,
@@ -1110,14 +1260,53 @@ function mountViewport(container, onFaceHover, onFaceClick) {
         offsets.set(lid, off + 3);
       }
 
+      const xrayMat = makeXrayMaterial(baseColor);
+
       const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 1;
       mesh.userData = {
         partName: p.name,
         faceLabels: p.face_labels || [],
         triFaceIdx,
         triIndicesByLabel,
+        solidMat: mat,
+        xrayMat,
       };
       modelGroup.add(mesh);
+
+      // Per-part stencil writers + solid section cap quad (renders right after modelGroup)
+      const stencilOrder = 10 + partIdx * 2;
+      const backStencil = new THREE.Mesh(geo, stencilBackMat);
+      backStencil.renderOrder = stencilOrder;
+      backStencil.frustumCulled = false;
+      capGroup.add(backStencil);
+
+      const frontStencil = new THREE.Mesh(geo, stencilFrontMat);
+      frontStencil.renderOrder = stencilOrder;
+      frontStencil.frustumCulled = false;
+      capGroup.add(frontStencil);
+
+      // Slightly lighter matte shade of the part's color for a crisp machined cross-section face
+      const capColor = baseColor.clone().lerp(new THREE.Color(0xffffff), 0.18);
+      const capMat = new THREE.MeshStandardMaterial({
+        color: capColor,
+        roughness: 0.62,
+        metalness: 0.06,
+        side: THREE.DoubleSide,
+        stencilWrite: true,
+        stencilRef: 0,
+        stencilFunc: THREE.NotEqualStencilFunc,
+        stencilFail: THREE.ReplaceStencilOp,
+        stencilZFail: THREE.ReplaceStencilOp,
+        stencilZPass: THREE.ReplaceStencilOp,
+      });
+      const capMesh = new THREE.Mesh(capPlaneGeo, capMat);
+      capMesh.renderOrder = stencilOrder + 1;
+      capMesh.frustumCulled = false;
+      capMesh.userData = { isCapQuad: true, ownsMaterial: true };
+      capGroup.add(capMesh);
+
+      partIdx++;
 
       if (geo.boundingBox) {
         currentBounds.union(geo.boundingBox);
@@ -1184,6 +1373,9 @@ function mountViewport(container, onFaceHover, onFaceClick) {
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       clearMeshes();
       highlightMat.dispose();
+      stencilBackMat.dispose();
+      stencilFrontMat.dispose();
+      capPlaneGeo.dispose();
       clipQuadGeo.dispose();
       clipQuadMat.dispose();
       clipBorderGeo.dispose();
